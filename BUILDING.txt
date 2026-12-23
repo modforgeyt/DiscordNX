@@ -1,0 +1,6 @@
+Built with the official devkitPro image devkitpro/devkita64:20260219, cmake and ninja:
+  cmake -S . -B build-nx -G Ninja -DCMAKE_BUILD_TYPE=None -DCMAKE_TOOLCHAIN_FILE=/opt/devkitpro/cmake/Switch.cmake
+  ninja -C build-nx
+Results: build-nx/exefs.nsp, build-nx/discordnx.nro, build-nx/discordnx.ovl
+Tests on a PC (Linux): cmake -S . -B build-host -G Ninja && ninja -C build-host && build-host/dnx_test
+tools/patch_third_party.py lists every change made to the bundled libraries; they are already applied.

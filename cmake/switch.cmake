@@ -1,0 +1,22 @@
+# Service, app and overlay for the console.
+add_executable(dnx_sys src/sys/main.cpp)
+target_link_libraries(dnx_sys PRIVATE core)
+target_compile_definitions(dnx_sys PRIVATE DNX_REPO="${DNX_REPO}")
+target_link_options(dnx_sys PRIVATE -Wl,--gc-sections -Wl,-Map,${CMAKE_BINARY_DIR}/sys.map)
+nx_create_exefs(dnx_sys CONFIG src/sys/discordnx.json OUTPUT exefs.nsp)
+
+add_executable(dnx_app src/app/main.cpp src/ui/api_nx.cpp)
+target_link_libraries(dnx_app PRIVATE softcanvas swap)
+target_compile_options(dnx_app PRIVATE -O2)
+target_link_options(dnx_app PRIVATE -Wl,--gc-sections)
+nx_generate_nacp(OUTPUT app.nacp NAME "Discord NX" AUTHOR "Modforge" VERSION "${PROJECT_VERSION}")
+nx_create_nro(dnx_app OUTPUT discordnx.nro NACP app.nacp ICON ${CMAKE_SOURCE_DIR}/src/app/icon.jpg)
+
+add_executable(dnx_ovl src/ovl/main.cpp src/ui/api_nx.cpp)
+target_include_directories(dnx_ovl PRIVATE third_party/libtesla/include)
+target_link_libraries(dnx_ovl PRIVATE ui swap)
+target_compile_features(dnx_ovl PRIVATE cxx_std_20)
+target_compile_options(dnx_ovl PRIVATE -O2 -fno-exceptions)
+target_link_options(dnx_ovl PRIVATE -Wl,--gc-sections)
+nx_generate_nacp(OUTPUT ovl.nacp NAME "Discord NX" AUTHOR "Modforge" VERSION "${PROJECT_VERSION}")
+nx_create_nro(dnx_ovl OUTPUT discordnx.ovl NACP ovl.nacp NOICON)
