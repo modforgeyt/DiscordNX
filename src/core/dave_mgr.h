@@ -33,6 +33,10 @@ public:
     // Both return the output size, or -1 when the frame has to be dropped.
     int encrypt(u32 ssrc, const u8* in, size_t n, u8* out, size_t cap);
     int decrypt(u64 user, const u8* in, size_t n, u8* out, size_t cap);
+    // Finds who sent a frame by trying the keys of everyone the known list leaves out. 0 when nobody fits.
+    u64 identify(const u8* in, size_t n, u8* out, size_t cap, int& len, const std::vector<u64>& known);
+    // Asks to be added again, for when nothing can be decrypted any more. From the signaling thread.
+    void rejoin_group();
     bool encrypted() const { return e2ee_; }
 
 private:
@@ -42,6 +46,7 @@ private:
     void execute(u16 version);
     void setup_receiver(u64 user, u16 version);
     void recover(u16 id);
+    u16 last_transition_ = 0;
 
     const u64 self_, channel_;
     SendJson send_json_;

@@ -21,10 +21,10 @@ public:
             return;
         }
         // Cut to the visible area first: the renderer tests every single pixel.
-        if (x < 0) { w += x; x = 0; }
-        if (y < 0) { h += y; y = 0; }
-        if (x + w > width()) w = width() - x;
-        if (y + h > height()) h = height() - y;
+        if (x < x0_) { w += x - x0_; x = x0_; }
+        if (y < y0_) { h += y - y0_; y = y0_; }
+        if (x + w > x1_) w = x1_ - x;
+        if (y + h > y1_) h = y1_ - y;
         if (w > 0 && h > 0) r->drawRect(x, y, w, h, tsl::gfx::Renderer::a(col(c)));
     }
     void text(int x, int base, int size, uint32_t c, const std::string& s) override
@@ -35,13 +35,37 @@ public:
     {
         return s.empty() ? 0 : int(r->drawString(s.c_str(), false, 0, 0, float(size), tsl::style::color::ColorTransparent).first);
     }
-    void clip(int x, int y, int w, int h) override { r->enableScissoring(x, y, w, h); }
-    void unclip() override { r->disableScissoring(); }
+    void blend(int x, int y, uint32_t c, int a) override
+    {
+        if (x < x0_ || x >= x1_ || y < y0_ || y >= y1_) return;
+        tsl::Color k = col(c);
+        k.a = u8(a >> 4);
+        if (k.a) r->setPixelBlendDst(x, y, tsl::gfx::Renderer::a(k));
+    }
+    void clip(int x, int y, int w, int h) override
+    {
+        x0_ = x < 0 ? 0 : x;
+        y0_ = y < 0 ? 0 : y;
+        x1_ = x + w > width() ? width() : x + w;
+        y1_ = y + h > height() ? height() : y + h;
+        r->enableScissoring(x0_, y0_, x1_ - x0_, y1_ - y0_);
+    }
+    void unclip() override
+    {
+        r->disableScissoring();
+        x0_ = y0_ = 0;
+        x1_ = width();
+        y1_ = height();
+    }
+
+private:
+    int x0_ = 0, y0_ = 0, x1_ = 448, y1_ = 720;
 };
 
 static struct { bool on; int x, y; u64 at; } g_touch;
 static NxApi* g_api;
 static Ui* g_ui;
+static LogShare* g_logs;
 
 class Panel : public tsl::elm::Element {
 public:
@@ -113,10 +137,14 @@ public:
         g_api = new NxApi();
         g_ui = new Ui(*g_api, true);
         g_ui->local_time = nx_local_time;
+        g_logs = new LogShare("sdmc:");
+        nx_logs_begin(*g_ui, *g_logs, "overlay");
     }
     void exitServices() override
     {
+        nx_logs_end(*g_logs, "overlay");
         delete g_ui;
+        delete g_logs;
         delete g_api;
         timeExit();
     }

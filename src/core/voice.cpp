@@ -83,6 +83,16 @@ void Voice::queue_bin(const std::vector<u8>& b)
     if (sendq_.size() < 64) sendq_.emplace_back(false, std::string(b.begin(), b.end()));
 }
 
+static const std::string kSpeaking = "{\"op\":5,\"d\":{\"speaking\":";
+
+// One line that shows where sound gets stuck. Counts only.
+void Voice::report(const char* when)
+{
+    logf("%s: sent %u (failed %u), received %u, played %llu, unknown sender %u, locked %u, mic %d level %d, speaker %d, encrypted %d", when,
+         unsigned(n_tx_), unsigned(n_send_fail_), unsigned(n_rx_), (unsigned long long)pkts_in_.load(), unsigned(n_foreign_), unsigned(n_locked_),
+         mic_state_.load(), mic_level_.load(), sound_state_.load(), int(e2ee()));
+}
+
 // ---- signaling ----
 
 void Voice::ws_main(void* p)
@@ -95,6 +105,7 @@ void Voice::ws_main(void* p)
         v->fail(Status::Ended, "The call used too much memory");
         logf("voice exception %.80s", e.what());
     }
+    if (v->n_rx_ || v->n_tx_) v->report("call over");
     v->stop_media();
 }
 
@@ -123,9 +134,11 @@ void Voice::run_ws()
         logf("voice socket closed, code %d", code);
         if (resumed_ok_) failures = 0;
         switch (code) {
-        case 4014:
-        case 4021:
-        case 4022: fail(Status::Ended, "You were disconnected from the call"); return;
+        case 4014: // moved, removed, or the main connection was lost
+        case 4022: // the call ended or goes on at another server
+            fail(Status::Lost, "You were disconnected from the call");
+            return;
+        case 4021: fail(Status::Ended, "Discord ended the call: too many requests"); return;
         case 4017: fail(Status::Ended, "This channel needs newer call encryption"); return;
         case 4004:
         case 4006:
@@ -177,6 +190,7 @@ bool Voice::session_loop(WebSocket& ws, bool resume)
     }
     if (!ws.send_text(hello)) return false;
     const u64 began = now_ms();
+    u64 report_at = began + 10000;
 
     auto on_data = [&](bool text, bool first, bool last, const char* p, size_t n) {
         if (first) { in_msg_.clear(); too_big_ = false; }
@@ -198,6 +212,12 @@ bool Voice::session_loop(WebSocket& ws, bool resume)
                 sendq_.pop_front();
             }
             if (!ws.send(m.first, m.second.data(), m.second.size())) return false;
+            if (m.first && m.second.compare(0, kSpeaking.size(), kSpeaking) == 0) announced_ = m.second[kSpeaking.size()] == '1';
+        }
+        if (heal_.exchange(false)) dave_->rejoin_group();
+        if (now_ms() >= report_at) {
+            report("call");
+            report_at = now_ms() + 30000;
         }
         if (!ws.poll(20, on_data)) return false;
         const u64 t = now_ms();
@@ -268,6 +288,7 @@ void Voice::on_text(WebSocket& ws, const std::string& m)
         std::string ext;
         u16 ext_port = 0;
         if (port == 0 || port > 65535 || !open_udp(ip, u16(port), num_ssrc, ext, ext_port)) {
+            logf("no answer from the voice server over UDP, port %u", port);
             fail(Status::Rejoin, "Your network blocks voice traffic (UDP)");
             break;
         }
@@ -290,8 +311,10 @@ void Voice::on_text(WebSocket& ws, const std::string& m)
         dave_->set_ssrc(ssrc_);
         dave_->on_session(u16(ver));
         if (!aead_ok_ || !start_media()) { fail(Status::Ended, "Not enough memory for a call"); break; }
+        // Discord wants to hear this once before any voice.
+        queue_json(kSpeaking + "0,\"delay\":0,\"ssrc\":" + to_str(ssrc_) + "}}");
         status_ = Status::Connected;
-        logf("voice connected, e2ee version %u", ver);
+        logf("voice connected, %s, e2ee version %u", mode_.c_str(), ver);
         break;
     }
     case 9:
@@ -465,18 +488,42 @@ void Voice::on_packet(u8* p, size_t n)
     const u8* body = plain + ext;
     const size_t blen = end - ext;
     if (blen == 0) return;
+    if (n_rx_++ == 0) logf("first voice packet arrived");
 
-    u64 user;
+    u64 user = 0;
+    std::vector<u64> known;
     {
         Lock l(spk_mtx_);
         auto it = ssrc_user_.find(ssrc);
-        if (it == ssrc_user_.end()) return;
-        user = it->second;
+        if (it != ssrc_user_.end()) user = it->second;
+        else if (now_ms() >= next_guess_)
+            for (auto& k : ssrc_user_) known.push_back(k.second);
     }
     u8 opus[kMaxPkt];
-    int on = dave_->decrypt(user, body, blen, opus, sizeof opus);
-    if (on <= 0) return;
-    ++pkts_in_;
+    int on = -1;
+    if (user) on = dave_->decrypt(user, body, blen, opus, sizeof opus);
+    else {
+        // Someone who was already talking when we came in: Discord may not have said who it is.
+        ++n_foreign_;
+        if (now_ms() < next_guess_) return;
+        user = dave_->identify(body, blen, opus, sizeof opus, on, known);
+        if (!user) { next_guess_ = now_ms() + 200; return; }
+        Lock l(spk_mtx_);
+        if (ssrc_user_.size() < 512) ssrc_user_[ssrc] = user;
+    }
+    if (on <= 0) {
+        ++n_locked_;
+        // Seconds without a single readable packet: our keys are out of step.
+        if (locked_run_++ == 0) locked_since_ = now_ms();
+        if (locked_run_ > 100 && now_ms() - locked_since_ > 5000) {
+            logf("voice can't be decrypted");
+            heal_ = true;
+            locked_run_ = 0;
+        }
+        return;
+    }
+    locked_run_ = 0;
+    if (pkts_in_++ == 0) logf("first voice packet decrypted");
 
     Lock l(spk_mtx_);
     auto it = speakers_.find(ssrc);
@@ -607,6 +654,7 @@ void Voice::play_main(void* p)
     while (!v->media_stop_) {
         if (!open) {
             open = v->out_ && v->out_->open();
+            v->sound_state_ = open ? 1 : 2;
             if (!open) { sleep_ms(500); continue; }
         }
         bool any = false;
@@ -621,6 +669,7 @@ void Voice::play_main(void* p)
             out[size_t(i)] = s16(x > 32767 ? 32767 : x < -32768 ? -32768 : x);
         }
         if (!v->out_->write(out.data())) {
+            logf("the speaker stopped taking sound");
             v->out_->close();
             open = false;
             sleep_ms(200);
@@ -650,7 +699,8 @@ void Voice::send_opus(const u8* opus, size_t n, u32 ts)
             return;
     }
     memcpy(pkt + 12 + len, nonce, 4);
-    ::send(udp_, pkt, 12 + len + 4, 0);
+    if (::send(udp_, pkt, 12 + len + 4, 0) < 0) ++n_send_fail_;
+    else if (n_tx_++ == 0) logf("first voice packet sent");
 }
 
 void Voice::tx_main(void* p)
@@ -675,7 +725,8 @@ void Voice::tx_main(void* p)
     double noise = 100;
     auto speaking = [&](bool on) {
         v->sending_ = on;
-        v->queue_json("{\"op\":5,\"d\":{\"speaking\":" + std::string(on ? "1" : "0") + ",\"delay\":0,\"ssrc\":" + to_str(v->ssrc_) + "}}");
+        if (!on) v->announced_ = false;
+        v->queue_json(kSpeaking + std::string(on ? "1" : "0") + ",\"delay\":0,\"ssrc\":" + to_str(v->ssrc_) + "}}");
     };
     while (!v->media_stop_) {
         if (!open) {
@@ -731,10 +782,10 @@ void Voice::tx_main(void* p)
             if (!v->sending_) speaking(true);
             tail = 5;
             int n = opus_encode(enc, pcm, kFrame, out, sizeof out);
-            if (n > 0) v->send_opus(out, size_t(n), ts);
+            if (n > 0 && v->announced_) v->send_opus(out, size_t(n), ts);
         }
         else if (tail > 0) {
-            v->send_opus(kSilence, 3, ts);
+            if (v->announced_) v->send_opus(kSilence, 3, ts);
             if (--tail == 0) speaking(false);
         }
     }

@@ -1,4 +1,4 @@
-Discord NX 1.0.1 by Modforge
+Discord NX 1.1.0 by Modforge
 Chat and voice calls for Discord servers, as an app and as a matching overlay.
 Unofficial: not made or approved by Discord.
 
@@ -31,17 +31,29 @@ Messages and your voice appear under the bot's name. There are no DMs and no fri
    A  open, write         Y  send a screenshot (in a chat)
    B  back                -  microphone on or off during a call
    +  send (overlay keyboard)
+   L and R  jump in lists, or flip pages in a big call
+
+   In a call you see everyone's picture. A green ring means that person is talking, a red badge
+   means muted. The pictures come straight from Discord.
 
    To talk, plug a headset with a microphone into the headphone jack. Bluetooth headsets have no
    microphone on the Switch. In a game, turn the sound of the call up or down on the call page.
 
 UPDATES
+   Coming from 1.0.1: open Discord NX and choose the update on the first page.
    Coming from 1.0.0: copy the three folders over the old ones by hand once, then restart the Switch.
    After that, Discord NX looks for a new release on github.com/modforgeyt/DiscordNX when you open it,
    at most once a day. If there is one, choose "Update to ..." on the first page (not during a call),
    then "Close to finish the update", and open it again. The Switch doesn't need a restart.
    A download that is cut off or changed is refused, and the old version stays. token.txt isn't touched.
    Keep the files in the folders they came in, or updates won't find them.
+
+IF IT CRASHES
+   Open Discord NX again and choose "Get the log files" (also in Settings). It shows a QR code.
+   Scan it with a phone on the same Wi-Fi and you get one text file with the logs and the system's
+   crash reports about Discord NX. It works only while that page is open, for at most 10 minutes.
+   The token, messages and memory dumps are left out. Anyone who gets the file can read the rest,
+   such as error lines and times, so send it only to whoever helps you.
 
 GOOD TO KNOW
    - Screen sharing: Discord gives bots no way to do it. The screenshot button is the closest.
@@ -55,4 +67,4 @@ GOOD TO KNOW
 
 LICENSES
    See the licenses folder in config/discordnx. Discord NX is under the GNU GPL,
-   version 3. The source code comes in discordnx-1.0.1-source.tar.gz.
+   version 3. The source code comes in discordnx-1.1.0-source.tar.gz.

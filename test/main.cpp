@@ -1,5 +1,12 @@
+#include <csignal>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#include <random>
 #include "client.h"
 #include "mock_server.h"
+#include "logshare.h"
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -30,8 +37,10 @@ struct ToneIn : AudioIn {
 };
 struct RecOut : AudioOut {
     std::mutex m; std::vector<s16> pcm; u64 next = 0;
-    bool open() override { next = now_ms(); return true; }
+    std::atomic<bool> gone{false};
+    bool open() override { next = now_ms(); return !gone; }
     bool write(const s16* s) override {
+        if (gone) return false;
         { Lock l(m); pcm.insert(pcm.end(), s, s + kFrame * 2); if (pcm.size() > 48000 * 2 * 2) pcm.erase(pcm.begin(), pcm.begin() + kFrame * 2); }
         next += 20;
         u64 t = now_ms();
@@ -62,6 +71,7 @@ struct Peer {
         ClientConfig cfg;
         cfg.api_host = "localhost";
         cfg.api_port = port;
+        cfg.pic_host = "localhost";
         cfg.load_token = [this](std::string& why) { if (token.empty()) why = "none"; return token; };
         cfg.capture = [] { return std::vector<u8>(300000, 7); };
         cfg.in = &in;
@@ -267,11 +277,12 @@ static void voice(mock::Server& s, bool xchacha)
     s.voice_kick(1003);
     CHECK(until([&] { return c.st().voice == VState::Idle; }, 5000));
     printf("  kicked: %s\n", c.st().toast);
-    CHECK(s.plaintext_frames == plain0);
+    CHECK(s.plaintext_frames == plain0 && s.early_voice == 0);
     CHECK(s.invalid_commits == inv0);
 }
 
 // Highest memory use of one client, with everybody else in another process. Thread stacks are extra.
+static std::string plain_png(u32 w, u32 h, u32 rgba, u32 say_w = 0);
 static int memory()
 {
     int fd[2], back[2];
@@ -282,6 +293,8 @@ static int memory()
         s.bots = {{1001, tok(1), "alice"}};
         for (int i = 2; i < 10; ++i) s.bots.push_back({u64(1000 + i), tok(i), "p" + std::to_string(i)});
         s.guild_padding = 20000;
+        for (auto& b : s.bots) b.avatar = std::string(32, 'a');
+        s.web = [](const std::string&, const std::string&, const std::string&) { const std::string b = plain_png(128, 128, 0xFF0000FF); return "HTTP/1.1 200 X\r\nContent-Length: " + to_str(b.size()) + "\r\n\r\n" + b; };
         tls_global_init(s.ca_pem.c_str());
         u32 n = u32(s.ca_pem.size());
         (void)!write(fd[1], &s.port, 2);
@@ -320,6 +333,7 @@ static int memory()
         ClientConfig cfg;
         cfg.api_host = "localhost";
         cfg.api_port = port;
+        cfg.pic_host = "localhost";
         cfg.load_token = [](std::string&) { return tok(1); };
         cfg.capture = [] { std::vector<u8> v(0x80000); v.resize(300000); return v; };
         cfg.in = &in;
@@ -340,8 +354,14 @@ static int memory()
         CHECK(until([&] { return call(Cmd::GetState, nullptr, 0).e2ee; }, 15000));
         sleep_ms(6000);
         show("call with 9 people talking");
+        auto pic = [&](u64 id) { static u8 o[kListBuf]; size_t ol; PicIn p{id, PicKind::User, 0}; c.handle(u32(Cmd::GetPic), reinterpret_cast<const u8*>(&p), sizeof p, o, sizeof o, ol); PicOut r; memcpy(&r, o, sizeof r); return r.state == PicState::Ready; };
+        int ready = 0;
+        for (u64 id = 1001; id < 1010; ++id) ready += until([&] { return pic(id); }, 5000);
+        CHECK(ready == 9);
+        show("all their pictures");
+        for (u64 id = 1001; id < 1010; ++id) pic(id);
         call(Cmd::SendShot, &T, 8);
-        sleep_ms(1500);
+        for (int i = 0; i < 1500; ++i) { pic(1001 + u64(i % 9)); sleep_ms(1); }
         show("screenshot during the call");
         c.stop();
     }
@@ -393,6 +413,152 @@ static void fuzz(mock::Server& s)
 }
 
 // Hostile input during a call: damaged media frames and random signaling.
+static std::string ask(int port, const std::string& req, int chunk = 0)
+{
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in a{};
+    a.sin_family = AF_INET; a.sin_port = htons(u16(port)); a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (connect(fd, reinterpret_cast<sockaddr*>(&a), sizeof a)) { close(fd); return "refused"; }
+    for (size_t at = 0; at < req.size();) {
+        const size_t n = chunk ? std::min(size_t(chunk), req.size() - at) : req.size() - at;
+        if (send(fd, req.data() + at, n, MSG_NOSIGNAL) <= 0) break;
+        at += n;
+        if (chunk) sleep_ms(2);
+    }
+    std::string out;
+    char b[4096];
+    for (ssize_t n; (n = recv(fd, b, sizeof b, 0)) > 0;) out.append(b, size_t(n));
+    close(fd);
+    return out;
+}
+
+// The page that hands out the log files.
+static void logs_test()
+{
+    const std::string root = "/tmp/dnx_logs", token = "MTIzNDU2Nzg5MDEyMzQ1Njc4." "GaBcDe." "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLM";
+    (void)!system("rm -rf /tmp/dnx_logs; mkdir -p /tmp/dnx_logs/config/discordnx /tmp/dnx_logs/atmosphere/crash_reports /tmp/dnx_logs/atmosphere/fatal_reports");
+    auto put = [&](const std::string& p, const std::string& s) { FILE* f = fopen((root + p).c_str(), "wb"); fwrite(s.data(), 1, s.size(), f); fclose(f); };
+    put("/config/discordnx/token.txt", token);
+    put("/config/discordnx/log.txt", "[1] started\n[2] odd line with " + token + " inside\n[3] \"token\":\"" + token + "\"\nkey c2VjcmV0U2Vzc2lvbktleTEyMzQ1Njc4OTA= end\n");
+    put("/config/discordnx/log-previous.txt", std::string(200000, 'x') + "\n[9] last words\n");
+    const std::string dump = "Stack Dump:                    00 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f\n    0000001234560000     4d 54 49 7a 4e 44 55 32 4e 7a 67 35 4d 44 45 79\n    0000001234560010     4d 54 49 7a 4e 44 55 32 4e 7a 67 35 4d 44 45 79\n";
+    put("/atmosphere/crash_reports/01700000001_4200000000d15c0d.log", "Exception: Data Abort\nPC: 0000007100012345\nBuild Id: 1234567890ABCDEF1234567890ABCDEF12345678\n" + dump + "after\n");
+    put("/atmosphere/crash_reports/01700000002_0100000000001000.log", "another program, private\n");
+    put("/atmosphere/crash_reports/01700000003_010000000000100D.log", "Module: discordnx app\n");
+    put("/atmosphere/crash_reports/notes.txt", "discordnx not a report\n");
+    LogShare l(root);
+    const std::string t = l.collect();
+    CHECK(t.find("GaBcDe") == std::string::npos && t.find("c2VjcmV0") == std::string::npos && t.find("MTIz") == std::string::npos);
+    CHECK(t.find("odd line with [left out] inside") != std::string::npos && t.find("[9] last words") != std::string::npos);
+    CHECK(t.find("PC: 0000007100012345") != std::string::npos && t.find("1234567890ABCDEF1234567890ABCDEF12345678") != std::string::npos);
+    CHECK(t.find("4d 54 49") == std::string::npos && t.find("[memory dump left out]") != std::string::npos && t.find("after") != std::string::npos);
+    CHECK(t.find("private") == std::string::npos && t.find("Module: discordnx app") != std::string::npos && t.find("not a report") == std::string::npos);
+    CHECK(l.has_report() && t.size() < 150000);
+    // Every kind of token that Discord has used, at any place in a line. These are made up.
+    for (const char* k : {"MTA5NzU0ODYxMjM0NTY3ODkwMQ." "GxYz12." "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-", "NzkyNzE1NDU0MTk2MDg4ODQy." "X-hvzA." "Ovy4MCQywSkoMRRclStW4xAYK7I"})
+        for (const char* pre : {"", "x ", "\"", "Bot ", "a=", "token:"}) {
+            std::string s = std::string(pre) + k + "\n";
+            LogShare::clean(s);
+            CHECK(s.find("ywSko") == std::string::npos && s.find("GhIjKl") == std::string::npos);
+        }
+    // Noise never breaks it
+    std::mt19937 rng(5);
+    for (int i = 0; i < 3000; ++i) {
+        std::string s(rng() % 300, 0);
+        for (char& c : s) c = rng() % 3 ? "0a f\n.\"Zz9"[rng() % 10] : char(rng());
+        LogShare::clean(s);
+        CHECK(s.find('\0') == std::string::npos);
+    }
+    // Crash marks
+    CHECK(l.new_service_crash() && !l.new_service_crash());
+    put("/atmosphere/fatal_reports/01700000009_4200000000D15C0D.log", "x");
+    CHECK(l.new_service_crash() && !l.new_service_crash());
+    CHECK(!l.begin_run("app") && l.begin_run("app"));
+    l.end_run("app");
+    CHECK(!l.begin_run("app"));
+
+    // The server
+    u8 rnd[16];
+    for (u8& b : rnd) b = u8(rng());
+    CHECK(l.start(0, rnd, now_ms()) == LogShare::State::NoNetwork);
+    CHECK(l.start(htonl(INADDR_LOOPBACK), rnd, now_ms()) == LogShare::State::Ready && l.qr_size() > 20);
+    const std::string url = l.url();
+    const int port = atoi(url.c_str() + url.rfind(':') + 1);
+    const std::string path = url.substr(url.find('/', 8));
+    CHECK(path.size() == 1 + 16 + strlen("/discordnx-logs.txt"));
+    std::atomic<bool> stop{false};
+    std::mutex lm;
+    std::thread th([&] { while (!stop) { { Lock k(lm); l.poll(now_ms()); } usleep(500); } });
+    const std::string ok = ask(port, "GET " + path + " HTTP/1.1\r\nHost: x\r\n\r\n", 7);
+    CHECK(ok.compare(0, 15, "HTTP/1.1 200 OK") == 0 && ok.find("[9] last words") != std::string::npos && ok.find("GaBcDe") == std::string::npos);
+    const std::string hd = ask(port, "HEAD " + path + " HTTP/1.1\r\n\r\n");
+    CHECK(hd.find("200 OK") != std::string::npos && hd.size() < 500);
+    for (const std::string& bad : {std::string("GET / HTTP/1.1\r\n\r\n"), "GET " + path + "x HTTP/1.1\r\n\r\n", "POST " + path + " HTTP/1.1\r\n\r\n", "GET " + path.substr(0, 17) + "/../token.txt HTTP/1.1\r\n\r\n",
+                                   "GET " + path.substr(0, 17) + "/token.txt HTTP/1.1\r\n\r\n", std::string("GET /config/discordnx/token.txt HTTP/1.1\r\n\r\n"), std::string("\r\n\r\n"), "GET " + path.substr(0, 10) + "\r\n\r\n"}) {
+        const std::string r = ask(port, bad);
+        CHECK(r.compare(0, 12, "HTTP/1.1 404") == 0 && r.size() < 200);
+    }
+    CHECK(ask(port, "GET " + std::string(9000, 'a')).find("200") == std::string::npos);
+    { Lock k(lm); CHECK(l.served() == 1); }
+    for (int i = 0; i < 80 && [&] { Lock k(lm); return l.state() == LogShare::State::Ready; }(); ++i) ask(port, "GET /guess HTTP/1.1\r\n\r\n"); // guessing closes it
+    stop = true;
+    th.join();
+    CHECK(l.state() == LogShare::State::Expired && ask(port, "GET " + path + " HTTP/1.1\r\n\r\n") == "refused");
+    CHECK(l.start(htonl(INADDR_LOOPBACK), rnd, 1000) == LogShare::State::Ready);
+    l.poll(1000 + 11 * 60000);
+    CHECK(l.state() == LogShare::State::Expired);
+    l.start(htonl(INADDR_LOOPBACK), rnd, 1000);
+    l.stop();
+    CHECK(l.state() == LogShare::State::Off && l.url().empty() && ask(port, "GET " + path + " HTTP/1.1\r\n\r\n") == "refused");
+}
+
+// Things that go wrong on real networks.
+static void trouble(mock::Server& s)
+{
+    Peer a(440, tok(1), s.port), b(700, tok(2), s.port);
+    s.quiet_ids = true; // nobody is told whose sound it is
+    for (Peer* p : {&a, &b}) {
+        until([&] { return p->st().conn == Conn::Online; }, 8000);
+        p->id(Cmd::OpenGuild, G);
+        until([&] { return p->list<ChannelRec>(Cmd::ListChannels).size() == 4; }, 3000);
+        p->join(G, V);
+        until([&] { return p->st().voice == VState::Connected; }, 5000);
+    }
+    CHECK(until([&] { return a.out.tone(700) > 0.5 && b.out.tone(440) > 0.5; }, 10000));
+    CHECK(until([&] { int n = 0; for (auto& v : a.list<VoiceRec>(Cmd::ListVoice)) n += v.speaking; return n == 2; }, 2000)); // and it's shown correctly
+    s.quiet_ids = false;
+    // the call moves to another server: it goes on, without a message
+    for (int code : {4022, 4014}) {
+        const u32 toast = a.st().toast_id;
+        const int vi = s.voice_identifies;
+        s.voice_move(1001, code);
+        CHECK(until([&] { return s.voice_identifies > vi && a.st().voice == VState::Connected; }, 8000));
+        CHECK(until([&] { return a.out.tone(700) > 0.5 && b.out.tone(440) > 0.3; }, 8000));
+        CHECK(a.st().toast_id == toast && a.st().voice_channel == V);
+    }
+    // Wi-Fi goes away and comes back: refused at first, then a silent hole as after sleep
+    for (int kind : {1, 2}) {
+        s.set_outage(kind);
+        sleep_ms(kind == 1 ? 12000 : 20000);
+        CHECK(a.st().voice != VState::Idle && a.st().voice != VState::Connected);
+        s.set_outage(0);
+        const u64 t = now_ms();
+        a.out.clear();
+        b.out.clear();
+        CHECK(until([&] { return a.st().voice == VState::Connected && b.st().voice == VState::Connected && a.out.tone(700) > 0.5 && b.out.tone(440) > 0.5; }, 60000));
+        printf("  back %.1f s after outage %d\n", double(now_ms() - t) / 1000, kind);
+    }
+    // the speaker is refused, then works
+    CHECK(a.st().sound == 1);
+    a.out.gone = true;
+    CHECK(until([&] { return a.st().sound == 2; }, 3000));
+    a.out.gone = false;
+    CHECK(until([&] { return a.st().sound == 1; }, 3000));
+    // a full channel or missing permission: Discord just stays silent
+    CHECK(s.early_voice == 0);
+    CHECK(log_text().find("made-up-token") == std::string::npos && log_text().find("tok") == std::string::npos);
+}
+
 static void vfuzz(mock::Server& s)
 {
     Peer a(440, tok(1), s.port), b(700, tok(2), s.port);
@@ -675,6 +841,113 @@ static int package_test(const char* zip, const char* ver, const char* json)
     return g_fail != 0;
 }
 
+// ---- pictures ----
+
+static void be(std::string& s, u32 v) { for (int i = 3; i >= 0; --i) s += char(v >> (8 * i)); }
+static std::string chunk(const char* t, const std::string& d) { std::string s; be(s, u32(d.size())); return s + t + d + "crcc"; }
+static std::string plain_png(u32 w, u32 h, u32 rgba, u32 say_w)
+{
+    std::string raw;
+    for (u32 y = 0; y < h; ++y) { raw += '\0'; for (u32 x = 0; x < w; ++x) be(raw, rgba); }
+    std::string z = "\x78\x01";
+    for (size_t at = 0; at < raw.size(); at += 60000) {
+        const u32 n = u32(std::min<size_t>(60000, raw.size() - at));
+        z += char(at + n == raw.size()); le(z, n, 2); le(z, n ^ 0xFFFF, 2); z += raw.substr(at, n);
+    }
+    z += "adlr";
+    std::string head;
+    be(head, say_w ? say_w : w); be(head, h);
+    head += std::string("\x08\x06\0\0\0", 5);
+    return std::string("\x89PNG\r\n\x1a\n") + chunk("IHDR", head) + chunk("tEXt", "x") + chunk("IDAT", z.substr(0, 7)) + chunk("IDAT", z.substr(7)) + chunk("IEND", "");
+}
+static bool thumb(const std::string& s, std::vector<u16>& o, int side = kPicSide) { std::vector<u8> v(s.begin(), s.end()); return png_thumbnail(v.data(), v.size(), side, 0x2B2D31, o); }
+
+static void pics(mock::Server& s)
+{
+    std::vector<u16> o;
+    const std::string red = plain_png(128, 128, 0xFF0000FF);
+    CHECK(thumb(red, o) && o.size() == size_t(kPicSide * kPicSide) && o[0] == 0xF800 && o.back() == 0xF800);
+    CHECK(thumb(plain_png(1, 1, 0x00FF00FF), o) && o[5000] == 0x07E0);
+    CHECK(thumb(plain_png(20, 256, 0x12345600), o) && o[0] == (0x2B >> 3 << 11 | 0x2D >> 2 << 5 | 0x31 >> 3)); // see-through: background
+    CHECK(!thumb(plain_png(257, 2, 0), o) && !thumb(plain_png(8, 8, 0, 9), o) && !thumb(plain_png(8, 8, 0, 7), o) && !thumb("", o) && !thumb("GIF89a" + std::string(200, 'x'), o) && !thumb(plain_png(8, 8, 0, 0x80000000), o));
+    for (size_t n = 0; n < red.size(); n += 1 + n / 20) CHECK(!thumb(red.substr(0, n), o));
+    // Real files, made by other programs, if given: damaged in every way.
+    u32 x = 9;
+    auto rnd = [&] { x = x * 1664525 + 1013904223; return x >> 7; };
+    int good = 0, files = 0;
+    for (int f = 0;; ++f) {
+        const std::string base = "/tmp/pngs/" + std::to_string(f), file = slurp(base + ".png"), want = slurp(base + ".raw");
+        if (file.empty()) break;
+        ++files;
+        CHECK(thumb(file, o) == !want.empty());
+        if (thumb(file, o) == want.empty()) printf("  picture %d\n", f);
+        if (!want.empty()) {
+            int worst = 0;
+            for (size_t i = 0; i < o.size(); ++i) { const u8* w = reinterpret_cast<const u8*>(&want[i * 3]); worst = std::max({worst, abs((o[i] >> 11 << 3) - (w[0] & 0xF8)), abs((o[i] >> 5 & 63) * 4 - (w[1] & 0xFC)), abs((o[i] & 31) * 8 - (w[2] & 0xF8))}); }
+            CHECK(worst <= 8);
+            if (worst > 8) printf("  picture %d is off by %d\n", f, worst);
+        }
+        for (int i = 0; i < 1500; ++i) {
+            std::string b = file;
+            for (u32 k = 1 + rnd() % 4; k; --k) b[(i % 3 ? 8 : 60) + rnd() % (b.size() - 60)] = char(rnd());
+            if (i % 9 == 0) b.resize(rnd() % b.size());
+            good += thumb(b, o);
+        }
+    }
+    printf("  %d real files, %d damaged ones still drew something\n", files, good);
+    for (int i = 0; i < 20000; ++i) { u8 b[80], z[300]; for (u8& c : b) c = u8(rnd()); b[0] = 0x78; b[1] = 1; b[2] = u8((b[2] & 0xF8) | (i % 2 ? 5 : 3)); zlib_unpack(b, sizeof b, z, sizeof z); }
+
+    // Through the service.
+    const auto keep = s.bots;
+    s.bots[0].avatar = std::string(32, 'a');
+    s.bots[1].avatar = "a_" + std::string(32, 'b');
+    s.bots[2].avatar = "../../secret?x=" + std::string(17, 'c');
+    std::vector<std::string> seen;
+    std::string auth;
+    std::mutex wm;
+    int mode = 0;
+    s.web = [&](const std::string&, const std::string& path, const std::string& head) -> std::string {
+        Lock l(wm);
+        seen.push_back(path);
+        if (head.find("uthorization") != std::string::npos) auth = head;
+        std::string b = path.find("/icons/") == 0 ? plain_png(128, 128, 0x0000FFFF) : mode == 1 ? red + std::string(200000, 'z') : mode == 2 ? "not a picture" : red;
+        return "HTTP/1.1 " + std::string(mode == 3 ? "404" : "200") + " X\r\nContent-Length: " + to_str(b.size()) + "\r\n\r\n" + b;
+    };
+    for (mode = 0; mode < 4; ++mode) {
+        Peer p(440, tok(1), s.port), q(700, tok(2), s.port);
+        for (Peer* a : {&p, &q}) {
+            CHECK(until([&] { return a->st().conn == Conn::Online && !a->list<GuildRec>(Cmd::ListGuilds).empty(); }, 8000));
+            a->id(Cmd::OpenGuild, G);
+            until([&] { return a->list<ChannelRec>(Cmd::ListChannels).size() == 4; }, 3000);
+            a->join(G, V);
+        }
+        CHECK(until([&] { IdIn a{V}; std::string l = p.call(Cmd::ListVoice, &a, 8); ListHead h; memcpy(&h, l.data(), sizeof h); return h.total == 2; }, 8000));
+        auto get = [&](PicKind k, u64 id, u16* first = nullptr) {
+            PicIn a{id, k, 0};
+            std::string r = p.call(Cmd::GetPic, &a, sizeof a);
+            PicOut h;
+            memcpy(&h, r.data(), sizeof h);
+            if (first && r.size() > sizeof h) memcpy(first, r.data() + sizeof h, 2);
+            CHECK(r.size() == sizeof h + (h.state == PicState::Ready ? kPicSide * kPicSide * 2 : 0));
+            return h.state;
+        };
+        CHECK(p.st().self_id == 1001);
+        const PicState want = mode ? PicState::None : PicState::Ready;
+        u16 c = 0;
+        CHECK(until([&] { return get(PicKind::User, 1001) == want; }, 4000));
+        CHECK(until([&] { return get(PicKind::User, 1002, &c) == want; }, 4000) && (mode || c == 0xF800));
+        CHECK(until([&] { return get(PicKind::Guild, G, &c) == (mode == 3 ? PicState::None : PicState::Ready); }, 4000) && (mode == 3 || c == 0x001F));
+        CHECK(get(PicKind::User, 1003) == PicState::None && get(PicKind::User, 42) == PicState::None);
+        sleep_ms(300);
+    }
+    s.web = nullptr;
+    s.bots = keep;
+    Lock l(wm);
+    CHECK(auth.empty()); // the token never goes to the picture host
+    for (auto& a : seen) CHECK(a == "/avatars/1001/" + std::string(32, 'a') + ".png?size=128" || a == "/avatars/1002/a_" + std::string(32, 'b') + ".png?size=128" || a == "/icons/" + to_str(G) + "/" + std::string(32, '9') + ".png?size=128");
+    CHECK(seen.size() == 12); // each picture once per session
+}
+
 static void tls()
 {
     // A server whose certificate isn't signed by a trusted root must be refused.
@@ -688,6 +961,7 @@ static void tls()
 
 int main(int argc, char** argv)
 {
+    signal(SIGPIPE, SIG_IGN); // the pretend server writes to connections that are gone
     std::string what = argc > 1 ? argv[1] : "all";
     if (what == "memory") return memory();
     if (what == "package" && argc > 4) return package_test(argv[2], argv[3], argv[4]);
@@ -697,11 +971,14 @@ int main(int argc, char** argv)
     auto run = [&](const char* n, auto f) { if (what == "all" || what == n) { printf("%s\n", n); fflush(stdout); f(); } };
     run("unit", [&] { unit(); });
     run("tls", [&] { tls(); });
+    run("pics", [&] { pics(s); });
     run("update", [&] { update_test(s); });
     run("chat", [&] { chat(s); });
     run("big", [&] { big(s); });
     run("voice", [&] { voice(s, false); });
     run("voice2", [&] { voice(s, true); });
+    run("logs", [&] { logs_test(); });
+    run("trouble", [&] { trouble(s); });
     run("vfuzz", [&] { vfuzz(s); });
     run("fuzz", [&] { fuzz(s); });
     printf("%d checks passed, %d failed\n", g_ok, g_fail);

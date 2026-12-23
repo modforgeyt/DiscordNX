@@ -1,8 +1,10 @@
 // The whole user interface. The app and the overlay run this same code on different canvases,
 // which is what keeps them alike.
 #pragma once
+#include "logshare.h"
 #include "proto.h"
 #include <functional>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -17,6 +19,8 @@ public:
     virtual bool start_service() = 0;
 };
 
+enum class Symbol { Mic, MicOff, Ears, EarsOff, Speaker, Chat, Leave, Gear };
+
 // Colors are 0xRRGGBBAA.
 class Canvas {
 public:
@@ -28,6 +32,16 @@ public:
     virtual int measure(int size, const std::string& s) = 0;
     virtual void clip(int x, int y, int w, int h) = 0;
     virtual void unclip() = 0;
+    // One point, alpha 0 to 255. Outside the clip area it does nothing.
+    virtual void blend(int x, int y, uint32_t color, int alpha) = 0;
+
+    void round_rect(int x, int y, int w, int h, int r, uint32_t color);
+    void disc(int cx, int cy, int r, uint32_t color) { round_rect(cx - r, cy - r, 2 * r, 2 * r, r, color); }
+    void ring(int cx, int cy, int r, int thick, uint32_t color, bool upper_half = false);
+    void stroke(float x0, float y0, float x1, float y1, float w, uint32_t color);
+    // A square picture of side x side points in R5 G6 B5, drawn at another size with round corners.
+    void picture(int x, int y, int size, int r, const uint16_t* px, int side);
+    void symbol(Symbol k, int cx, int cy, int s, uint32_t color, uint32_t behind);
 };
 
 enum Key : uint32_t {
@@ -54,9 +68,16 @@ public:
     std::function<bool(const std::string& title, std::string& text)> system_keyboard;
     // Local hour and minute of a moment, where the C library doesn't know the time zone.
     std::function<bool(uint32_t, int& hour, int& minute)> local_time;
+    // For the page that hands out the log files. network(true) gives the Wi-Fi address in network
+    // order, or 0; network(false) tells that it isn't needed any more.
+    LogShare* logs = nullptr;
+    std::function<uint32_t(bool)> network;
+    std::function<void(uint8_t*, size_t)> random;
+    std::function<bool()> service_crashed; // looks for a new crash report
+    void it_crashed() { crashed_ = true; } // puts the offer on top
 
 private:
-    enum class Page { Servers, Channels, Chat, Voice, Settings, Help, Keyboard };
+    enum class Page { Servers, Channels, Chat, Voice, Settings, Help, Keyboard, Logs };
     struct Row {
         enum Kind { Item, Heading, Info, Slider, Member } kind = Item;
         std::string label, value;
@@ -65,8 +86,8 @@ private:
         uint8_t flag = 0;            // unread dot, speaking, switched on
         uint32_t vcolor = 0;
     };
-    struct Msg { uint64_t id; uint32_t time; std::string author, text; bool mine; };
-    struct Line { std::string s; uint8_t kind; bool mine; }; // 0 text, 1 author, 2 gap
+    struct Msg { uint64_t id, from; uint32_t time; std::string author, text; bool mine; };
+    struct Line { std::string s; uint8_t kind; bool mine; uint64_t from; }; // 0 text, 1 author, 2 gap
     struct Hit { int x, y, w, h, what; };
 
     bool call(Cmd c, const void* in = nullptr, size_t n = 0);
@@ -75,10 +96,16 @@ private:
     void fetch_guilds();
     void fetch_channels();
     void fetch_messages();
-    void fetch_members();
+    void fetch_members(uint64_t channel);
     template <typename T> void fetch_list(Cmd c, std::vector<T>& v);
     void build_rows();
-    void fill_rows();
+    void fill_rows(Page page, std::vector<Row>& rows);
+    void fetch_people(uint64_t now);
+    void fetch_picture(uint64_t now);
+    void share_logs(bool on);
+    void open_guild(uint64_t id);
+    bool rows_in_main() const;
+    Page side_page() const;
     void go(Page p);
     void back();
     void activate();
@@ -91,7 +118,14 @@ private:
     void restart_service();
     void say(const std::string& s);
     void layout_chat(Canvas& c, int width);
-    void draw_rows(Canvas& c, int x, int y, int w, int h);
+    void draw_rows(Canvas& c, const std::vector<Row>& rows, bool active, int x, int y, int w, int h);
+    void draw_rail(Canvas& c, int w, int h);
+    void draw_side(Canvas& c, int x, int w, int h);
+    void draw_call(Canvas& c, int x, int y, int w, int h);
+    void draw_tile(Canvas& c, const VoiceRec& m, int x, int y, int w, int h);
+    void draw_controls(Canvas& c, int x, int y, int w);
+    void draw_logs(Canvas& c, int x, int y, int w, int h);
+    void draw_icon(Canvas& c, PicKind kind, uint64_t id, const std::string& name, int x, int y, int size, int r);
     void draw_chat(Canvas& c, int x, int y, int w, int h);
     void draw_keyboard(Canvas& c, int x, int y, int w, int h);
     void draw_text_block(Canvas& c, int x, int y, int w, int h, const char* const* lines, size_t n);
@@ -104,7 +138,7 @@ private:
 
     Api& api_;
     const bool overlay_;
-    bool exit_ = false, up_ = false, version_ok_ = true;
+    bool exit_ = false, up_ = false, was_up_ = false, stopped_ = false, version_ok_ = true;
     StateOut st_{};
     std::string buf_;
     uint32_t rc_ = 0;
@@ -118,6 +152,9 @@ private:
     std::vector<GuildRec> guilds_;
     std::vector<ChannelRec> channels_;
     std::vector<VoiceRec> members_;
+    std::map<uint64_t, std::vector<VoiceRec>> people_; // who is in the voice channels of the open server
+    uint32_t seen_v_ = 0, seen_vc_ = 0;
+    uint64_t next_people_ = 0;
     std::vector<Msg> msgs_;
     std::vector<Line> lines_;
     int lines_w_ = 0;
@@ -139,6 +176,14 @@ private:
     std::vector<Hit> hits_;
     int drag_y_ = -1, drag_from_ = 0;
     int view_rows_ = 8, view_lines_ = 10;
+
+    int rail_scroll_ = 0;
+    int call_page_ = 0, call_pages_ = 1, last_button_ = 0;
+    bool crashed_ = false;
+
+    struct Pic { PicState state = PicState::Pending; uint64_t next = 0, used = 0; std::vector<uint16_t> px; };
+    std::map<uint64_t, Pic> pics_;   // by id * 2 + kind
+    uint64_t next_pic_ = 0;
 
     // on-screen keyboard
     std::string typed_;

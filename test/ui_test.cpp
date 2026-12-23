@@ -137,7 +137,7 @@ int main()
         v.press(KeyA);                     // joins the voice channel
         v.frames(160);
         v.shot("7_voice");
-        v.press(KeyDown, 2);
+        v.press(KeyDown);
         v.press(KeyRight, 3);
         CHECK(a.controls().volume == 130);
         v.press(KeyMinus);

@@ -27,6 +27,8 @@ Ws::~Ws()
     if (ssl) SSL_free(ssl);
     if (fd >= 0) ::close(fd);
 }
+std::atomic<int> g_outage{0};
+
 bool Ws::read_exact(void* p, size_t n)
 {
     char* c = static_cast<char*>(p);
@@ -37,7 +39,8 @@ bool Ws::read_exact(void* p, size_t n)
             if (pend) break;
             pollfd pf{fd, POLLIN, 0};
             int r = poll(&pf, 1, 50);
-            if (dead || r < 0) return false;
+            if (dead || r < 0 || g_outage == 1) return false;
+            if (g_outage == 2) { usleep(20000); continue; }
             if (r > 0) break;
         }
         std::lock_guard<std::mutex> l(wm);
@@ -51,7 +54,8 @@ bool Ws::read_exact(void* p, size_t n)
 bool Ws::write_all(const std::string& s)
 {
     std::lock_guard<std::mutex> l(wm);
-    if (dead) return false;
+    if (dead || g_outage == 1) return false;
+    if (g_outage == 2) return true; // lost on the way
     size_t at = 0;
     while (at < s.size()) {
         int r = SSL_write(ssl, s.data() + at, int(std::min<size_t>(s.size() - at, 16000)));
@@ -177,6 +181,8 @@ void Server::accept_loop()
         if (poll(&pf, 1, 100) <= 0) continue;
         int fd = accept(lfd_, nullptr, nullptr);
         if (fd < 0) continue;
+        while (outage == 2 && !stop_) usleep(20000);
+        if (outage == 1) { ::close(fd); continue; }
         std::lock_guard<std::mutex> l(tm_);
         threads_.emplace_back([this, fd] { serve(fd); });
     }
@@ -207,6 +213,8 @@ static std::string header(const std::string& h, const std::string& name)
     p += name.size() + 4;
     return h.substr(p, h.find("\r\n", p) - p);
 }
+
+static std::string avatar(const Bot& b) { return b.avatar.empty() ? "null" : "\"" + b.avatar + "\""; }
 
 void Server::serve_http(std::shared_ptr<Ws> w)
 {
@@ -252,7 +260,7 @@ void Server::serve_http(std::shared_ptr<Ws> w)
         auto msg = [&](u64 id, const std::string& content, const Bot& b) {
             std::string s = "{\"type\":0,\"id\":\"" + to_str(id) + "\",\"channel_id\":\"" + to_str(kText) + "\",\"content\":";
             json_quote(s, content);
-            s += ",\"mentions\":[{\"id\":\"77\",\"username\":\"zoe\",\"global_name\":\"Zoe Z\"}],\"attachments\":[],\"embeds\":[],\"author\":{\"id\":\"" + to_str(b.id) + "\",\"username\":\"" + b.name + "\",\"global_name\":null}";
+            s += ",\"mentions\":[{\"id\":\"77\",\"username\":\"zoe\",\"global_name\":\"Zoe Z\"}],\"attachments\":[],\"embeds\":[],\"author\":{\"id\":\"" + to_str(b.id) + "\",\"username\":\"" + b.name + "\",\"global_name\":null,\"avatar\":" + avatar(b) + "}";
             return s;
         };
         if (!bot) { st = 401; out = "{\"message\":\"401: Unauthorized\",\"code\":0}"; }
@@ -329,9 +337,10 @@ bool Server::read_msg(Ws& w, int& op, std::string& out)
     return op != 8;
 }
 
+
 std::string Server::member(const Bot& b)
 {
-    return "{\"nick\":null,\"user\":{\"id\":\"" + to_str(b.id) + "\",\"username\":\"" + b.name + "\",\"global_name\":\"" + b.name + " G\"},\"mute\":false,\"deaf\":false}";
+    return "{\"nick\":null,\"user\":{\"id\":\"" + to_str(b.id) + "\",\"username\":\"" + b.name + "\",\"global_name\":\"" + b.name + " G\",\"avatar\":" + avatar(b) + "},\"mute\":false,\"deaf\":false}";
 }
 
 std::string Server::guild_create(const Bot& b)
@@ -355,7 +364,7 @@ std::string Server::guild_create(const Bot& b)
         first = false;
         s += member(x);
     }
-    return s + "],\"id\":\"" + to_str(kGuild) + "\",\"name\":\"Test \\\"Server\\\"\"}";
+    return s + "],\"id\":\"" + to_str(kGuild) + "\",\"icon\":\"" + std::string(32, '9') + "\",\"name\":\"" + guild_name + "\"}";
 }
 
 void Server::serve_gateway(std::shared_ptr<Ws> w)
@@ -460,6 +469,22 @@ void Server::voice_raw(u64 user, int op, const std::string& d)
 {
     std::lock_guard<std::recursive_mutex> l(m_);
     if (auto v = vfind(user)) v->ws->frame(op, d);
+}
+void Server::set_outage(int o)
+{
+    outage = o;
+    g_outage = o;
+}
+void Server::voice_move(u64 user, int code)
+{
+    drop_voice(user, code);
+    usleep(400000); // the new address follows a moment later
+    std::lock_guard<std::recursive_mutex> l(m_);
+    VS& v = vstate_[user];
+    v.token = "tok" + to_str(next_msg_++);
+    for (auto& c : gw_)
+        if (c->user == user)
+            c->ws->text("{\"t\":\"VOICE_SERVER_UPDATE\",\"s\":" + to_str(u64(++c->seq)) + ",\"op\":0,\"d\":{\"token\":\"" + v.token + "\",\"guild_id\":\"" + to_str(kGuild) + "\",\"endpoint\":\"localhost:" + to_str(port) + "\"}}");
 }
 void Server::voice_kick(u64 user)
 {
@@ -591,13 +616,15 @@ void Server::on_voice_text(std::shared_ptr<VConn> v, const std::string& m)
             if (o->channel == v->channel && o != v) {
                 ids += (ids.empty() ? "\"" : ",\"") + to_str(o->user) + "\"";
                 vtext(*o, "{\"op\":11,\"d\":{\"user_ids\":[\"" + to_str(v->user) + "\"]}}");
-                vtext(*v, "{\"op\":5,\"d\":{\"user_id\":\"" + to_str(o->user) + "\",\"ssrc\":" + to_str(o->ssrc) + ",\"speaking\":0}}");
+                if (!quiet_ids) vtext(*v, "{\"op\":5,\"d\":{\"user_id\":\"" + to_str(o->user) + "\",\"ssrc\":" + to_str(o->ssrc) + ",\"speaking\":0}}");
             }
         vtext(*v, "{\"op\":4,\"d\":{\"mode\":\"" + mode + "\",\"secret_key\":[" + k + "],\"audio_codec\":\"opus\",\"dave_protocol_version\":1}}");
         if (!ids.empty()) vtext(*v, "{\"op\":11,\"d\":{\"user_ids\":[" + ids + "]}}");
         vbin(*v, 25, r.ext->GetMarshalledExternalSender());
     }
     else if (op == 5) {
+        v->spoke = true;
+        if (!quiet_ids)
         for (auto& o : vc_)
             if (o->channel == v->channel && o != v)
                 vtext(*o, "{\"op\":5,\"d\":{\"speaking\":" + to_str(spk) + ",\"user_id\":\"" + to_str(v->user) + "\",\"ssrc\":" + to_str(ssrc) + "}}");
@@ -717,7 +744,7 @@ void Server::udp_loop()
         sockaddr_in a{};
         socklen_t l = sizeof a;
         ssize_t n = recvfrom(udp_, b, sizeof b, 0, reinterpret_cast<sockaddr*>(&a), &l);
-        if (n <= 8) continue;
+        if (n <= 8 || outage) continue;
         std::lock_guard<std::recursive_mutex> g(m_);
         if (n == 74 && rd16be(b) == 1) {
             u32 ssrc = rd32be(b + 4);
@@ -741,6 +768,7 @@ void Server::udp_loop()
             continue;
         }
         ++media_frames;
+        if (!from->spoke) ++early_voice;
         const bool silence = pl == 3 && plain[0] == 0xF8;
         if (!silence && !(pl > 2 && plain[pl - 1] == 0xFA && plain[pl - 2] == 0xFA)) ++plaintext_frames;
         for (auto& v : vc_) {

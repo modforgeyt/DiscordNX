@@ -2,11 +2,13 @@
 #pragma once
 #include "json.h"
 #include "net.h"
+#include "png.h"
 #include "update.h"
 #include "proto.h"
 #include "voice.h"
 #include <atomic>
 #include <condition_variable>
+#include <cstring>
 #include <set>
 
 namespace dnx {
@@ -14,6 +16,7 @@ namespace dnx {
 struct ClientConfig {
     std::string api_host = "discord.com";
     u16 api_port = 443;
+    std::string pic_host = "cdn.discordapp.com"; // the only place pictures come from
     // Returns the bot token, or "" with a reason.
     std::function<std::string(std::string& why)> load_token;
     // Takes a JPEG of the screen. Empty on failure.
@@ -44,9 +47,26 @@ public:
     bool quitting() const { return quit_; }
 
 private:
-    struct Guild { u64 id; std::string name; };
+    // Discord names a picture by 32 hex digits, "a_" in front when it moves.
+    struct PicHash {
+        u8 b[16] = {};
+        u8 kind = 0; // 0 none, 1 still, 2 moving
+        bool operator==(const PicHash& o) const { return kind == o.kind && memcmp(b, o.b, 16) == 0; }
+        static PicHash parse(const std::string& s);
+        std::string text() const;
+    };
+    struct Guild { u64 id; std::string name; PicHash icon; };
+    struct User { u64 id; std::string name; PicHash pic; };
+    struct Pic {
+        PicKind kind;
+        u64 id;
+        PicHash hash;
+        PicState state;
+        u64 used, retry;
+        std::vector<u16> px;
+    };
     struct Channel { u64 id; u64 parent; s32 pos; u8 type; std::string name; };
-    struct Message { u64 id; std::string author, text; bool mine; };
+    struct Message { u64 id, author_id; std::string author, text; bool mine; };
     struct VState_ { u64 guild, channel, user; u8 muted, deaf; };
     struct Unread { u64 guild, channel; };
     enum class JobT { Channels, Messages, Send, Shot, Check, Install };
@@ -57,13 +77,13 @@ private:
         u64 id = 0, channel = 0, guild = 0, author = 0;
         int type = 0, embeds = 0, stickers = 0;
         bool has_content = false, has_author = false;
-        std::string content, username, global, nick;
+        std::string content, username, global, nick, avatar;
         std::vector<std::string> files;
         struct Mention { u64 id = 0; std::string name; bool global = false; };
         std::vector<Mention> mentions;
         void on(JsonReader& r, const char* base, JType t, const std::string& v);
     };
-    struct UserBuild { u64 id = 0; std::string username, global, nick;
+    struct UserBuild { u64 id = 0; std::string username, global, nick, avatar;
         std::string best() const { return !nick.empty() ? nick : !global.empty() ? global : username; } };
     struct VsBuild { u64 channel = 0, user = 0; bool mute = false, deaf = false; std::string session; };
 
@@ -78,7 +98,7 @@ private:
         double interval = 0;
         u64 id = 0, guild = 0, channel = 0;
         bool unavailable = false;
-        std::string name, session, url, token, endpoint;
+        std::string name, icon, session, url, token, endpoint;
         UserBuild me;
         std::vector<Guild> guilds;
         std::vector<VsBuild> vs;
@@ -117,7 +137,9 @@ private:
     void push_job(Job j);
     Message finish(MsgBuild& b);
     void add_message(MsgBuild& b, bool update);
-    void remember_user(u64 id, const std::string& name);
+    void remember_user(u64 id, const std::string& name, const std::string& avatar);
+    bool do_pic();
+    PicState get_pic(PicKind k, u64 id, u8* px);
     std::string user_name(u64 id);
     void sort_channels(std::vector<Channel>& v);
 
@@ -137,7 +159,8 @@ private:
     std::vector<Channel> channels_;
     std::deque<Message> messages_;
     std::vector<VState_> vstates_;
-    std::vector<std::pair<u64, std::string>> users_;
+    std::vector<User> users_;
+    std::vector<Pic> pics_;
     std::vector<Unread> unread_;
     u64 open_guild_ = 0, open_channel_ = 0;
     bool loading_c_ = false, loading_m_ = false;
@@ -169,9 +192,13 @@ private:
     std::string v_session_, v_token_, v_endpoint_;
     u64 v_joined_guild_ = 0, v_joined_channel_ = 0, v_deadline_ = 0, v_retry_at_ = 0;
     int v_retries_ = 0;
+    std::string v_lost_;           // why the last voice connection ended, while a new one may follow
+    bool v_leave_first_ = false;   // a new session: clear what Discord may remember of the old call
+    bool probe_now_ = false;
+    bool v_probe_ = false;         // the main connection has to prove itself first
 
     // REST thread only
-    HttpClient http_;
+    HttpClient http_, pic_http_;
     u64 next_get_ = 0, next_post_ = 0;
 };
 

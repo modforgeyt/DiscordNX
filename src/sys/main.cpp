@@ -15,6 +15,7 @@ static constexpr const char* kDir = "sdmc:/config/discordnx";
 static constexpr const char* kToken = "sdmc:/config/discordnx/token.txt";
 static constexpr const char* kSettings = "sdmc:/config/discordnx/settings.txt";
 static constexpr const char* kLog = "sdmc:/config/discordnx/log.txt";
+static constexpr const char* kOldLog = "sdmc:/config/discordnx/log-previous.txt";
 
 extern "C" {
 
@@ -72,6 +73,19 @@ void __appExit(void)
 
 // ---- sound ----
 
+// Notes why a sound device refused, once per reason.
+static bool sound_ok(const char* what, Result rc)
+{
+    static Result last[4];
+    static u32 at;
+    if (R_SUCCEEDED(rc)) return true;
+    for (Result x : last)
+        if (x == rc) return false;
+    last[at++ % 4] = rc;
+    logf("%s refused, 0x%x", what, rc);
+    return false;
+}
+
 static constexpr size_t kBufSize = 0x1000; // devices want whole pages
 static_assert(kFrame * 4 <= kBufSize);
 
@@ -80,15 +94,20 @@ public:
     bool open() override
     {
         close();
-        if (R_FAILED(audoutInitialize())) return false;
-        if (audoutGetSampleRate() != 48000 || audoutGetChannelCount() != 2) { audoutExit(); return false; }
+        if (!sound_ok("speaker", audoutInitialize())) return false;
+        if (audoutGetSampleRate() != 48000 || audoutGetChannelCount() != 2 || audoutGetPcmFormat() != PcmFormat_Int16) {
+            logf("speaker format not usable: %u Hz, %u channels, format %u", audoutGetSampleRate(), audoutGetChannelCount(), unsigned(audoutGetPcmFormat()));
+            audoutExit();
+            return false;
+        }
         for (auto& m : mem_)
             if (!m) m = static_cast<u8*>(memalign(0x1000, kBufSize));
         for (auto& m : mem_)
             if (!m) { audoutExit(); return false; }
         used_ = 0;
-        up_ = R_SUCCEEDED(audoutStartAudioOut());
+        up_ = sound_ok("speaker start", audoutStartAudioOut());
         if (!up_) audoutExit();
+        else logf("speaker open");
         return up_;
     }
     bool write(const s16* s) override
@@ -97,7 +116,7 @@ public:
         if (used_ < kCount) b = &buf_[used_], b->buffer = mem_[used_], ++used_;
         else {
             u32 n = 0;
-            if (R_FAILED(audoutWaitPlayFinish(&b, &n, 1000000000ULL)) || !n || !b) return false;
+            if (!sound_ok("speaker wait", audoutWaitPlayFinish(&b, &n, 1000000000ULL)) || !n || !b) return false;
         }
         memcpy(b->buffer, s, kFrame * 4);
         armDCacheFlush(b->buffer, kBufSize);
@@ -105,7 +124,7 @@ public:
         b->buffer_size = kBufSize;
         b->data_size = kFrame * 4;
         b->data_offset = 0;
-        return R_SUCCEEDED(audoutAppendAudioOutBuffer(b));
+        return sound_ok("speaker block", audoutAppendAudioOutBuffer(b));
     }
     void close() override
     {
@@ -130,24 +149,29 @@ public:
     bool open() override
     {
         close();
-        if (R_FAILED(audinInitialize())) return false;
+        if (!sound_ok("microphone", audinInitialize())) return false;
         ch_ = audinGetChannelCount();
-        if (audinGetSampleRate() != 48000 || ch_ < 1 || ch_ > 2 || audinGetPcmFormat() != PcmFormat_Int16) { audinExit(); return false; }
+        if (audinGetSampleRate() != 48000 || ch_ < 1 || ch_ > 2 || audinGetPcmFormat() != PcmFormat_Int16) {
+            logf("microphone format not usable: %u Hz, %u channels, format %u", audinGetSampleRate(), ch_, unsigned(audinGetPcmFormat()));
+            audinExit();
+            return false;
+        }
         for (u32 i = 0; i < kCount; ++i) {
             mem_[i] = static_cast<u8*>(memalign(0x1000, kBufSize));
             if (!mem_[i]) { audinExit(); close(); return false; }
             memset(mem_[i], 0, kBufSize);
             armDCacheFlush(mem_[i], kBufSize);
         }
-        up_ = R_SUCCEEDED(audinStartAudioIn());
+        up_ = sound_ok("microphone start", audinStartAudioIn());
         for (u32 i = 0; up_ && i < kCount; ++i) {
             buf_[i] = AudioInBuffer{};
             buf_[i].buffer = mem_[i];
             buf_[i].buffer_size = kBufSize;
             buf_[i].data_size = u64(kFrame) * 2 * ch_;
-            if (R_FAILED(audinAppendAudioInBuffer(&buf_[i]))) up_ = false;
+            if (!sound_ok("microphone block", audinAppendAudioInBuffer(&buf_[i]))) up_ = false;
         }
         if (!up_) { audinStopAudioIn(); audinExit(); close(); }
+        else logf("microphone open, %u channels", ch_);
         return up_;
     }
     bool read(s16* mono) override
@@ -157,7 +181,14 @@ public:
         if (R_FAILED(audinWaitCaptureFinish(&b, &n, 100000000ULL)) || !n || !b) return false;
         armDCacheFlush(b->buffer, kBufSize);
         const s16* p = static_cast<const s16*>(b->buffer);
-        for (int i = 0; i < kFrame; ++i) mono[i] = ch_ == 2 ? s16((s32(p[2 * i]) + p[2 * i + 1]) / 2) : p[i];
+        // The number of bytes that really arrived can be smaller.
+        const int have = b->data_size / 2 / ch_ < u64(kFrame) ? int(b->data_size / 2 / ch_) : kFrame;
+        for (int i = 0; i < kFrame; ++i) {
+            s32 sum = 0, used = 0;
+            for (u32 c = 0; i < have && c < ch_; ++c)
+                if (const s32 v = p[u32(i) * ch_ + c]) sum += v, ++used; // a one-ear headset fills one side only
+            mono[i] = s16(used ? sum / used : 0);
+        }
         b->data_size = u64(kFrame) * 2 * ch_;
         return R_SUCCEEDED(audinAppendAudioInBuffer(b));
     }
@@ -257,6 +288,30 @@ static void serve(Client& client)
     };
     std::string saved_log;
     u64 log_at = 0;
+    // Must not run while an answer waits in the message buffer, because file calls use that too.
+    auto files = [&] {
+        // Files are written between requests, also while the app keeps asking. When something crashes,
+        // the last lines are the ones that matter, so the log is saved soon after it changes.
+        const u64 now = now_ms();
+        if (g_save && now > g_save_at) {
+            g_save = false;
+            char b[64];
+            snprintf(b, sizeof b, "volume=%u mic=%u\n", unsigned(client.controls().volume), unsigned(client.controls().mic_gain));
+            write_file(kSettings, b);
+        }
+        if (now > log_at) {
+            log_at = now + 5000;
+            try {
+                std::string l = log_text();
+                if (l != saved_log) {
+                    write_file(kLog, l);
+                    saved_log.swap(l);
+                }
+            }
+            catch (const std::exception&) {
+            }
+        }
+    };
     for (;;) {
         if (reply == INVALID_HANDLE) hipcMakeRequestInline(tls, .type = CmifCommandType_Invalid);
         s32 idx = -1;
@@ -265,26 +320,7 @@ static void serve(Client& client)
         reply = INVALID_HANDLE;
 
         if (R_VALUE(rc) == KERNELRESULT(TimedOut)) {
-            // Quiet moments are used for files, so that a slider doesn't write at every step.
-            const u64 now = now_ms();
-            if (g_save && now > g_save_at) {
-                g_save = false;
-                char b[64];
-                snprintf(b, sizeof b, "volume=%u mic=%u\n", unsigned(client.controls().volume), unsigned(client.controls().mic_gain));
-                write_file(kSettings, b);
-            }
-            if (now > log_at) {
-                log_at = now + 60000;
-                try {
-                    std::string l = log_text();
-                    if (l != saved_log) {
-                        write_file(kLog, l);
-                        saved_log.swap(l);
-                    }
-                }
-                catch (const std::exception&) {
-                }
-            }
+            files();
             continue;
         }
         if (R_VALUE(rc) == KERNELRESULT(ConnectionClosed)) {
@@ -338,6 +374,7 @@ static void serve(Client& client)
                 }
             }
         }
+        files();
         const HipcRequest w = hipcMakeRequestInline(tls, .type = 0, .num_data_words = 3);
         w.data_words[0] = 0; // the transport worked; the answer itself follows
         w.data_words[1] = answer;
@@ -358,6 +395,10 @@ int main(int, char**)
 {
     mkdir("sdmc:/config", 0777);
     mkdir(kDir, 0777);
+
+    // The log of the run before stays, since it may show why that one ended.
+    remove(kOldLog);
+    rename(kLog, kOldLog);
 
     static const SocketInitConfig sock = {
         .tcp_tx_buf_size = 0x4000, .tcp_rx_buf_size = 0x4000, .tcp_tx_buf_max_size = 0, .tcp_rx_buf_max_size = 0,

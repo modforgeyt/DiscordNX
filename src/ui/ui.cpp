@@ -6,10 +6,13 @@
 namespace dnx {
 
 // Palette
-static constexpr uint32_t cBg = 0x12161CF4, cBar = 0x1B222BFF, cLine = 0x2C3642FF, cText = 0xE9EEF4FF, cDim = 0x93A1B0FF,
-                          cAccent = 0x35C9A5FF, cSel = 0x263340FF, cWarn = 0xF2B35EFF, cBad = 0xF0706AFF, cKey = 0x222B36FF;
+static constexpr uint32_t cRail = 0x1E1F22FF, cSide = 0x2B2D31FF, cMain = 0x313338FF, cInput = 0x383A40FF, cStage = 0x111214FF, cSel = 0x404249FF, cLine = 0x3F4147FF,
+                          cText = 0xDBDEE1FF, cHead = 0xF2F3F5FF, cDim = 0x949BA4FF, cAccent = 0x5865F2FF, cGood = 0x23A55AFF, cWarn = 0xF0B232FF, cBad = 0xF23F43FF,
+                          cWhite = 0xFFFFFFFF;
+static constexpr int kOvlTop = 64, kAppTop = 60, kFoot = 40;
+enum Touch { TKey = 10000, TOpen = 20000, TBack, THome, TMute, TRail = 30000, TSide = 40000 };
 
-enum Action { ANone, AGuild, AText, AVoiceChan, AVoicePage, ASettings, AMute, ADeaf, AVolume, AGain, ALeave, ACallChat, AReconnect, AHelp, AExit, AStart, ACheck, AInstall, AFinish, ARestart };
+enum Action { ANone, AGuild, AText, AVoiceChan, AVoicePage, ASettings, AMute, ADeaf, AVolume, AGain, ALeave, ACallChat, AReconnect, AHelp, AExit, AStart, ACheck, AInstall, AFinish, ARestart, ALogs };
 
 static const char* const kKeys[2][4] = {{"1234567890", "qwertyuiop", "asdfghjkl'", "zxcvbnm,.?"}, {"!@#$%^&*()", "QWERTYUIOP", "ASDFGHJKL\"", "ZXCVBNM-_:"}};
 static constexpr int kCols = 10, kRows = 5; // the fifth row holds the wide keys
@@ -69,9 +72,9 @@ template <typename T> void Ui::fetch_list(Cmd c, std::vector<T>& v)
 void Ui::fetch_guilds() { fetch_list(Cmd::ListGuilds, guilds_); }
 void Ui::fetch_channels() { fetch_list(Cmd::ListChannels, channels_); }
 
-void Ui::fetch_members()
+void Ui::fetch_members(uint64_t channel)
 {
-    IdIn a{0};
+    IdIn a{channel};
     members_.clear();
     if (!call(Cmd::ListVoice, &a, sizeof a) || buf_.size() < sizeof(ListHead)) return;
     ListHead h;
@@ -81,6 +84,91 @@ void Ui::fetch_members()
     members_.resize(n);
     if (n) memcpy(static_cast<void*>(members_.data()), buf_.data() + sizeof h, n * sizeof(VoiceRec));
     for (auto& m : members_) m.name[sizeof m.name - 1] = 0;
+}
+
+// Who sits in the voice channels of the open server, for the channel list.
+void Ui::fetch_people(uint64_t now)
+{
+    if (now < next_people_ || (seen_v_ == st_.rev_voice && seen_vc_ == seen_c_ && st_.voice == VState::Idle)) return;
+    next_people_ = now + 500;
+    seen_v_ = st_.rev_voice;
+    seen_vc_ = seen_c_;
+    people_.clear();
+    std::vector<VoiceRec> keep;
+    keep.swap(members_);
+    int asked = 0;
+    for (auto& c : channels_) {
+        if (c.type != kChanVoice || (!c.members && c.id != st_.voice_channel)) continue;
+        if (++asked > 12) break;
+        fetch_members(c.id);
+        if (!members_.empty()) people_[c.id].swap(members_);
+    }
+    members_.swap(keep);
+}
+
+// One picture at a time, and only those that were drawn lately.
+void Ui::fetch_picture(uint64_t now)
+{
+    if (now < next_pic_ || !up_ || !version_ok_ || st_.conn != Conn::Online) return;
+    const size_t most = overlay_ ? 40 : 200;
+    if (pics_.size() > most) {
+        auto old = pics_.begin();
+        for (auto it = pics_.begin(); it != pics_.end(); ++it)
+            if (it->second.used < old->second.used) old = it;
+        if (old->second.used + 1000 < now) pics_.erase(old);
+    }
+    for (auto& e : pics_) {
+        Pic& p = e.second;
+        if (now < p.next || p.used + 1000 < now) continue;
+        next_pic_ = now + 30;
+        PicIn in{e.first >> 1, e.first & 1 ? PicKind::Guild : PicKind::User, 0};
+        p.next = now + 1000;
+        if (!call(Cmd::GetPic, &in, sizeof in) || buf_.size() < sizeof(PicOut)) return;
+        PicOut o;
+        memcpy(&o, buf_.data(), sizeof o);
+        const size_t want = size_t(kPicSide) * kPicSide * 2;
+        if (o.state == PicState::Ready && buf_.size() >= sizeof o + want) {
+            p.state = o.state;
+            p.next = now + 600000; // people change their picture now and then
+            const int side = overlay_ ? kPicSide * 2 / 3 : kPicSide;
+            std::vector<uint16_t> full(want / 2);
+            memcpy(full.data(), buf_.data() + sizeof o, want);
+            if (side == kPicSide) p.px.swap(full);
+            else { // 3 x 3 points become 2 x 2, to save the overlay's memory
+                p.px.resize(size_t(side * side));
+                auto px = [&](int x, int y) { return full[size_t(y * kPicSide + x)]; };
+                for (int y = 0; y < side; ++y)
+                    for (int x = 0; x < side; ++x) {
+                        const int u = x / 2 * 3, v = y / 2 * 3, a = x & 1 ? 2 : 0, b = y & 1 ? 2 : 0;
+                        const uint16_t q[4] = {px(u + a, v + b), px(u + 1, v + b), px(u + a, v + 1), px(u + 1, v + 1)};
+                        static const int m[4] = {4, 2, 2, 1};
+                        int R = 4, G = 4, B = 4;
+                        for (int i = 0; i < 4; ++i) R += (q[i] >> 11) * m[i], G += (q[i] >> 5 & 63) * m[i], B += (q[i] & 31) * m[i];
+                        p.px[size_t(y * side + x)] = uint16_t(R / 9 << 11 | G / 9 << 5 | B / 9);
+                    }
+            }
+        }
+        else if (o.state == PicState::None) {
+            p.state = o.state;
+            p.next = now + 60000;
+            std::vector<uint16_t>().swap(p.px);
+        }
+        else p.next = now + 250;
+        return;
+    }
+}
+
+void Ui::share_logs(bool on)
+{
+    if (!logs) return;
+    if (!on) {
+        logs->stop();
+        if (network) network(false);
+        return;
+    }
+    uint8_t rnd[16] = {};
+    if (random) random(rnd, sizeof rnd);
+    logs->start(network && random ? network(true) : 0, rnd, now_);
 }
 
 void Ui::fetch_messages()
@@ -99,7 +187,7 @@ void Ui::fetch_messages()
             memcpy(&m, buf_.data() + at, sizeof m);
             at += sizeof m;
             if (at + m.author_len + m.text_len > buf_.size()) break;
-            msgs_.push_back({m.id, m.unix_time, buf_.substr(at, m.author_len), buf_.substr(at + m.author_len, m.text_len), m.mine != 0});
+            msgs_.push_back({m.id, m.author, m.unix_time, buf_.substr(at, m.author_len), buf_.substr(at + m.author_len, m.text_len), m.mine != 0});
             at += size_t(m.author_len) + m.text_len;
         }
         if (i == 0 || msgs_.size() >= h.total) break;
@@ -170,7 +258,8 @@ void Ui::fetch_state(uint64_t now)
         }
         else lost_ = 0;
     }
-    if (page_ == Page::Voice) fetch_members();
+    if (page_ == Page::Voice) fetch_members(0);
+    if (guild_ && s.guild == guild_ && s.conn == Conn::Online) fetch_people(now);
 }
 
 void Ui::update(uint64_t now)
@@ -178,6 +267,12 @@ void Ui::update(uint64_t now)
     now_ = now;
     if (now >= next_state_) {
         fetch_state(now);
+        if (was_up_ && !up_) {
+            stopped_ = true;
+            if (service_crashed && service_crashed()) crashed_ = true;
+        }
+        was_up_ = up_;
+        if (up_) stopped_ = false;
         if (!up_ && !auto_started_) { // the service isn't started with the console, only when it is needed
             auto_started_ = true;
             started_at_ = now;
@@ -190,6 +285,8 @@ void Ui::update(uint64_t now)
         }
         build_rows();
     }
+    fetch_picture(now);
+    if (logs && page_ == Page::Logs) logs->poll(now);
     if (page_ == Page::Voice && st_.voice == VState::Idle && now > next_members_) back();
 }
 
@@ -201,7 +298,7 @@ void Ui::build_rows()
     const bool same = rows_page_ == page_ && cursor_ >= 0 && cursor_ < int(rows_.size());
     const int action = same ? rows_[size_t(cursor_)].action : 0;
     const uint64_t id = same ? rows_[size_t(cursor_)].id : 0;
-    fill_rows();
+    fill_rows(page_, rows_);
     if (same && action) {
         int found = -1;
         for (size_t i = 0; i < rows_.size() && found < 0; ++i)
@@ -212,11 +309,11 @@ void Ui::build_rows()
     clamp_cursor(1);
 }
 
-void Ui::fill_rows()
+void Ui::fill_rows(Page page, std::vector<Row>& rows)
 {
-    rows_.clear();
+    rows.clear();
     auto add = [&](Row::Kind k, std::string label, std::string value = "", int action = 0, uint64_t id = 0, uint8_t flag = 0, uint32_t vc = cDim) {
-        rows_.push_back({k, std::move(label), std::move(value), action, id, flag, vc});
+        rows.push_back({k, std::move(label), std::move(value), action, id, flag, vc});
     };
     // The app and the background part can differ after an update, until both were started again.
     auto add_version_rows = [&] {
@@ -228,18 +325,21 @@ void Ui::fill_rows()
         if (up_ && !version_ok_) add_version_rows();
         else if (auto_started_ && now_ - started_at_ < 5000) add(Row::Info, "Starting...");
         else {
-            add(Row::Info, "The background part isn't running. It needs about 5 MB of free system memory: close other background tools, or check that all files were copied.");
+            if (stopped_) add(Row::Info, "The background part stopped by itself. Its log files can show why.");
+            else add(Row::Info, "The background part isn't running. It needs about 5 MB of free system memory: close other background tools, or check that all files were copied.");
             add(Row::Item, "Start it", "", AStart);
         }
+        if (logs) add(Row::Item, "Get the log files", "with a QR code", ALogs);
         return;
     }
     auto call_row = [&] {
         if (st_.voice == VState::Idle) return;
         const char* s = st_.voice == VState::Connected ? (st_.muted ? "muted" : "in call") : st_.voice == VState::Joining ? "joining..." : "reconnecting...";
-        add(Row::Item, std::string("Call: ") + st_.voice_name, s, AVoicePage, 0, 1, st_.voice == VState::Connected ? cAccent : cWarn);
+        add(Row::Item, st_.voice_name, s, AVoicePage, 0, 1, st_.voice == VState::Connected ? cGood : cWarn);
     };
-    switch (page_) {
+    switch (page) {
     case Page::Servers:
+        if (crashed_ && logs) add(Row::Item, "It didn't close normally", "Get the log files", ALogs, 0, 1, cWarn);
         if (service_age() != 0) add_version_rows();
         else if (st_.update == Upd::Available) add(Row::Item, std::string("Update to ") + st_.update_version, "you have " DNX_VERSION, AInstall, 0, 1);
         else if (st_.update == Upd::Downloading) add(Row::Info, "Downloading version " + std::string(st_.update_version) + "... " + std::to_string(st_.update_percent) + "%");
@@ -264,29 +364,27 @@ void Ui::fill_rows()
                 if (c.type == kChanCategory) add(Row::Heading, c.name);
                 else if (c.type == kChanVoice) {
                     const bool here = st_.voice != VState::Idle && st_.voice_channel == c.id;
-                    std::string v = here ? "in call" : c.members ? std::to_string(c.members) + (c.members == 1 ? " person" : " people") : "";
-                    add(Row::Item, std::string("Voice: ") + c.name, v, AVoiceChan, c.id, 0, here ? cAccent : cDim);
+                    add(Row::Item, c.name, here ? "in call" : "", AVoiceChan, c.id, 0, cGood);
+                    auto it = people_.find(c.id);
+                    if (it == people_.end()) continue;
+                    size_t n = 0;
+                    for (auto& m : it->second) {
+                        if (++n > 12) { add(Row::Member, std::to_string(it->second.size() - 12) + " more", ""); break; }
+                        add(Row::Member, m.name, m.deafened ? "d" : m.muted ? "m" : "", 0, m.id, m.speaking);
+                    }
                 }
-                else add(Row::Item, std::string("# ") + c.name, "", AText, c.id, c.unread);
+                else add(Row::Item, c.name, "", AText, c.id, c.unread);
             }
         break;
-    case Page::Voice: {
-        const char* mic = st_.mic == Mic::Missing ? "no microphone" : st_.muted || st_.deafened ? "off" : st_.sending ? "sending" : "on";
-        add(Row::Item, "Microphone", mic, AMute, 0, 0, st_.mic == Mic::Missing ? cWarn : st_.sending ? cAccent : cDim);
-        add(Row::Item, "Hear the call", st_.deafened ? "off" : "on", ADeaf);
+    case Page::Voice:
+        // Four round buttons, then two sliders. draw_controls places them.
+        add(Row::Item, st_.mic == Mic::Missing ? "No mic" : st_.muted || st_.deafened ? "Unmute" : "Mute", "", AMute);
+        add(Row::Item, st_.deafened ? "Undeafen" : "Deafen", "", ADeaf);
+        add(Row::Item, "Chat", "", ACallChat);
+        add(Row::Item, "Leave", "", ALeave);
         add(Row::Slider, "Volume", std::to_string(st_.volume) + "%", AVolume, st_.volume);
         add(Row::Slider, "Mic boost", std::to_string(st_.mic_gain) + "%", AGain, st_.mic_gain);
-        add(Row::Item, "Chat of this call", "", ACallChat);
-        add(Row::Item, "Leave call", "", ALeave);
-        add(Row::Heading, st_.voice != VState::Connected ? "Connecting..." : st_.e2ee ? "In the call, end-to-end encrypted" : "In the call");
-        for (auto& m : members_) {
-            const char* v = m.deafened ? "deafened" : m.muted ? "muted" : m.speaking ? "talking" : "";
-            add(Row::Member, std::string(m.name) + (m.self ? " (you)" : ""), v, 0, m.id, m.speaking, m.speaking ? cAccent : cDim);
-        }
-        if (st_.voice == VState::Connected && members_.size() <= 1) add(Row::Info, "Nobody else is here yet.");
-        if (st_.mic == Mic::Missing) add(Row::Info, "To talk, plug a headset with a microphone into the headphone jack.");
         break;
-    }
     case Page::Settings:
         add(Row::Info, st_.self_name[0] ? std::string("Signed in as ") + st_.self_name : std::string("Not signed in"));
         add(Row::Info, st_.status);
@@ -296,6 +394,7 @@ void Ui::fill_rows()
         if (st_.update == Upd::Checking) add(Row::Info, "Looking for updates...");
         else if (st_.update != Upd::Available && st_.update != Upd::Downloading && st_.update != Upd::Installed && service_age() == 0)
             add(Row::Item, "Check for updates", st_.update == Upd::Current ? "up to date" : "", ACheck);
+        if (logs) add(Row::Item, "Get the log files", "with a QR code", ALogs);
         add(Row::Heading, "About");
         add(Row::Info, "Discord NX " DNX_VERSION " by Modforge. Unofficial: not made or approved by Discord. Calls use Discord's own libdave library.");
         break;
@@ -317,6 +416,21 @@ void Ui::clamp_cursor(int dir)
             if (selectable(rows_[size_t(i)].kind)) { cursor_ = i; return; }
 }
 
+// Short lists that need room to explain something go in the main area.
+bool Ui::rows_in_main() const
+{
+    return page_ == Page::Settings || (page_ == Page::Servers && (!up_ || !version_ok_ || st_.conn == Conn::NoToken));
+}
+
+// The list that stays next to a chat or a call.
+Ui::Page Ui::side_page() const
+{
+    if (page_ == Page::Channels || page_ == Page::Servers) return page_;
+    for (size_t i = stack_.size(); i-- > 0;)
+        if (stack_[i] == Page::Channels) return Page::Channels;
+    return Page::Servers;
+}
+
 void Ui::go(Page p)
 {
     stack_.push_back(page_);
@@ -325,12 +439,14 @@ void Ui::go(Page p)
     cursor_ = scroll_ = 0;
     chat_scroll_ = 0;
     next_state_ = 0;
-    if (p == Page::Voice) next_members_ = now_ + 1500; // time for the join to show up
+    if (p == Page::Voice) next_members_ = now_ + 1500, call_page_ = 0; // time for the join to show up
+    if (p == Page::Logs) share_logs(true);
     build_rows();
 }
 
 void Ui::back()
 {
+    if (page_ == Page::Logs) share_logs(false);
     if (page_ == Page::Chat) {
         IdIn a{0};
         channel_ = 0;
@@ -368,6 +484,7 @@ void Ui::activate()
         guild_ = r.id;
         guild_name_ = r.label;
         channels_.clear();
+        people_.clear();
         seen_c_ = 0;
         command(Cmd::OpenGuild, &a, sizeof a);
         go(Page::Channels);
@@ -378,7 +495,7 @@ void Ui::activate()
         if (r.action == ACallChat && st_.guild != st_.voice_guild) { say("Open the call's server first"); break; }
         IdIn a{r.action == AText ? r.id : st_.voice_channel};
         channel_ = a.id;
-        channel_name_ = r.action == AText ? r.label.substr(2) : std::string(st_.voice_name);
+        channel_name_ = r.action == AText ? r.label : std::string(st_.voice_name);
         msgs_.clear();
         lines_dirty_ = true;
         seen_m_ = 0;
@@ -395,6 +512,7 @@ void Ui::activate()
     case AVoicePage: go(Page::Voice); break;
     case ASettings: go(Page::Settings); break;
     case AHelp: go(Page::Help); break;
+    case ALogs: crashed_ = false; go(Page::Logs); break;
     case AMute: st_.muted = !st_.muted; if (!st_.muted) st_.deafened = 0; send_voice(); break;
     case ADeaf: st_.deafened = !st_.deafened; send_voice(); break;
     case ALeave: command(Cmd::LeaveVoice, nullptr, 0); back(); break;
@@ -429,7 +547,7 @@ void Ui::restart_service()
         if (up_) old_service_ = true; // 1.0.0 doesn't know this request
         return;
     }
-    up_ = false;
+    up_ = was_up_ = stopped_ = false;
     auto_started_ = true;
     version_ok_ = true;
     first_state_ = true;
@@ -456,7 +574,7 @@ void Ui::move(int dir)
     int i = cursor_ + dir;
     while (i >= 0 && i < int(rows_.size()) && !selectable(rows_[size_t(i)].kind)) i += dir;
     if (i >= 0 && i < int(rows_.size())) cursor_ = i;
-    else scroll_ += dir; // lets the text above or below the last entry scroll into view
+    else if (page_ != Page::Voice) scroll_ += dir; // lets the text above or below the last entry scroll into view
 }
 
 void Ui::write_message()
@@ -514,6 +632,17 @@ void Ui::key_press()
     }
 }
 
+void Ui::open_guild(uint64_t id)
+{
+    while (!stack_.empty()) back();
+    for (size_t i = 0; i < rows_.size(); ++i)
+        if (rows_[i].action == AGuild && rows_[i].id == id) {
+            cursor_ = int(i);
+            activate();
+            return;
+        }
+}
+
 // ---- input ----
 
 void Ui::input(const Input& in, uint64_t now)
@@ -530,10 +659,23 @@ void Ui::input(const Input& in, uint64_t now)
         drag_from_ = page_ == Page::Chat ? chat_scroll_ : scroll_;
         for (auto& h : hits_)
             if (in.tx >= h.x && in.tx < h.x + h.w && in.ty >= h.y && in.ty < h.y + h.h) {
-                if (h.what >= 1000) { kx_ = (h.what - 1000) % kCols; ky_ = (h.what - 1000) / kCols; key_press(); }
-                else if (h.what == 900) d |= KeyA;
-                else if (h.what == 901) d |= KeyB;
-                else { cursor_ = h.what; d |= KeyA; }
+                const int t = h.what;
+                if (t >= TSide) { // the list beside a chat or a call
+                    const Page p = side_page();
+                    while (page_ != p && !stack_.empty()) back();
+                    if (page_ != p || t - TSide >= int(rows_.size())) break;
+                    cursor_ = t - TSide;
+                    d |= KeyA;
+                }
+                else if (t >= TRail) {
+                    if (size_t(t - TRail) < guilds_.size()) open_guild(guilds_[size_t(t - TRail)].id);
+                }
+                else if (t == TOpen) d |= KeyA;
+                else if (t == TBack) d |= KeyB;
+                else if (t == TMute) d |= KeyMinus;
+                else if (t == THome) while (!stack_.empty()) back();
+                else if (t >= TKey) { kx_ = (t - TKey) % kCols; ky_ = (t - TKey) / kCols; key_press(); }
+                else if (size_t(t) < rows_.size()) { cursor_ = t; if (rows_[size_t(t)].kind != Row::Slider) d |= KeyA; }
                 break;
             }
     }
@@ -586,16 +728,41 @@ void Ui::input(const Input& in, uint64_t now)
         else if (d & KeyB) back();
         return;
     }
+    if (page_ == Page::Logs) {
+        if (d & KeyB) back();
+        else if ((d & KeyA) && logs && logs->state() != LogShare::State::Ready) share_logs(true);
+        return;
+    }
     if (page_ == Page::Help) {
         if (d & (KeyB | KeyA)) back();
         return;
     }
+    if (page_ == Page::Voice && rows_.size() == 6) {
+        if (d & KeyL) call_page_ = (call_page_ + call_pages_ - 1) % call_pages_;
+        if (d & KeyR) call_page_ = (call_page_ + 1) % call_pages_;
+        if (cursor_ < 4) {
+            if ((d & KeyLeft) && cursor_ > 0) --cursor_;
+            if ((d & KeyRight) && cursor_ < 3) ++cursor_;
+            last_button_ = cursor_;
+            if (d & KeyDown) cursor_ = 4;
+        }
+        else {
+            if (d & KeyLeft) adjust(-1);
+            if (d & KeyRight) adjust(1);
+            if ((d & KeyDown) && cursor_ == 4) cursor_ = 5;
+            else if (d & KeyUp) cursor_ = cursor_ == 5 ? 4 : last_button_;
+        }
+        if (d & KeyA) activate();
+        else if (d & KeyB) back();
+        if (!exit_) build_rows();
+        return;
+    }
+    if (page_ == Page::Channels && (d & KeyLeft)) { back(); return; }
+    if (page_ == Page::Servers && (d & KeyRight) && size_t(cursor_) < rows_.size() && rows_[size_t(cursor_)].action == AGuild) { activate(); return; }
     if (d & KeyUp) move(-1);
     if (d & KeyDown) move(1);
     if (d & KeyL) for (int i = 0; i < view_rows_ - 1; ++i) move(-1);
     if (d & KeyR) for (int i = 0; i < view_rows_ - 1; ++i) move(1);
-    if (d & KeyLeft) adjust(-1);
-    if (d & KeyRight) adjust(1);
     if (d & KeyA) activate();
     else if (d & KeyB) back();
     else if ((d & KeyPlus) && !overlay_) exit_ = true;
@@ -642,10 +809,11 @@ std::string Ui::title() const
     case Page::Servers: return "Discord NX";
     case Page::Channels: return guild_name_;
     case Page::Chat:
-    case Page::Keyboard: return "# " + channel_name_;
+    case Page::Keyboard: return channel_name_;
     case Page::Voice: return st_.voice_name;
     case Page::Settings: return "Settings";
     case Page::Help: return "How to set up";
+    case Page::Logs: return "Get the log files";
     }
     return "";
 }
@@ -659,6 +827,8 @@ std::string Ui::hints() const
     case Page::Chat: return A + "Write" + s + Y + "Screenshot" + s + B + "Back" + mute;
     case Page::Keyboard: return P + "Send" + s + B + "Erase" + s + X + "Shift" + s + M + "Close";
     case Page::Help: return B + "Back";
+    case Page::Logs: return B + "Back" + (logs && logs->state() != LogShare::State::Ready ? s + A + "Try again" : "");
+    case Page::Voice: return A + "Select" + s + B + "Back" + mute + (call_pages_ > 1 ? s + "\uE0E4 \uE0E5 More people" : "");
     case Page::Servers: return A + "Open" + s + B + "Close" + mute;
     default: return A + "Select" + s + B + "Back" + mute;
     }
@@ -667,34 +837,183 @@ std::string Ui::hints() const
 void Ui::draw(Canvas& c)
 {
     const int W = c.width(), H = c.height();
-    const int pad = W > 800 ? 80 : 20;
-    const int top = 78, bottom = 56;
+    const int top = overlay_ ? kOvlTop : kAppTop, y = top, h = H - top - kFoot;
     hits_.clear();
-    c.rect(0, 0, W, H, overlay_ ? cBg : cBg | 0xFF);
-    c.rect(0, 0, W, top, cBar);
-    c.rect(0, top - 2, W, 2, cLine);
+    c.rect(0, 0, W, H, cMain);
 
-    const bool good = up_ && st_.conn == Conn::Online;
+    // Where the main area starts. The overlay is narrow: there a chat or a call takes all of it.
+    int x = 0;
+    const bool lists = page_ == Page::Servers || page_ == Page::Channels;
+    if (!overlay_) {
+        draw_rail(c, 76, H);
+        draw_side(c, 76, 284, H);
+        x = 360;
+    }
+    else if (page_ == Page::Channels) {
+        draw_rail(c, 60, H);
+        x = 60;
+    }
+    const int pad = overlay_ ? (x ? 10 : 18) : 28, mx = x + pad, mw = W - x - 2 * pad;
+
+    // The bar on top
     const char* cs = !up_ ? "Not running" : st_.conn == Conn::Online ? "Online" : st_.conn == Conn::Connecting ? "Connecting" : "Offline";
-    const int cw = c.measure(16, cs);
-    c.text(W - pad - cw, 48, 16, good ? cAccent : cWarn, cs);
-    c.rect(W - pad - cw - 16, 38, 8, 8, good ? cAccent : cWarn);
-    c.text(pad, 50, 26, cText, cut(c, 26, title(), W - 2 * pad - cw - 40));
+    const bool good = up_ && st_.conn == Conn::Online;
+    int tx = mx, room = mw;
+    if (overlay_ && lists) {
+        const int cw = c.measure(15, cs);
+        c.text(W - pad - cw, top / 2 + 6, 15, good ? cGood : cWarn, cs);
+        c.disc(W - pad - cw - 12, top / 2 + 1, 5, good ? cGood : cWarn);
+        room -= cw + 30;
+    }
+    else if (page_ == Page::Voice) c.symbol(Symbol::Speaker, mx + 12, top / 2, 22, cDim, cMain), tx += 34, room -= 34;
+    else if (page_ == Page::Chat || page_ == Page::Keyboard) c.text(mx, top / 2 + 10, 28, cDim, "#"), tx += 28, room -= 28;
+    std::string t = title();
+    if (!overlay_ && lists && !rows_in_main()) t = page_ == Page::Servers ? "Welcome" : "Pick a channel";
+    if (page_ == Page::Voice) {
+        const char* e = st_.voice == VState::Joining ? "Connecting..." : st_.voice != VState::Connected ? "Reconnecting..." : st_.e2ee ? "End-to-end encrypted" : "Connected";
+        const int ew = c.measure(15, e);
+        c.text(W - pad - ew, top / 2 + 6, 15, st_.voice == VState::Connected ? cGood : cWarn, e);
+        room -= ew + 16;
+    }
+    c.text(tx, top / 2 + 8, 22, cHead, cut(c, 22, t, room));
+    c.rect(x, top - 1, W - x, 1, cRail);
 
-    const int y = top + 6, h = H - top - bottom - 12;
-    if (page_ == Page::Chat) draw_chat(c, pad, y, W - 2 * pad, h);
-    else if (page_ == Page::Keyboard) draw_keyboard(c, pad, y, W - 2 * pad, h);
-    else if (page_ == Page::Help) draw_text_block(c, pad, y, W - 2 * pad, h, kHelp, sizeof kHelp / sizeof *kHelp);
-    else draw_rows(c, pad, y, W - 2 * pad, h);
+    switch (page_) {
+    case Page::Chat: draw_chat(c, mx, y, mw, h); break;
+    case Page::Keyboard: draw_keyboard(c, mx, y + 8, mw, h - 12); break;
+    case Page::Help: draw_text_block(c, mx, y + 6, mw, h - 6, kHelp, sizeof kHelp / sizeof *kHelp); break;
+    case Page::Voice: draw_call(c, x, y, W - x, h); break;
+    case Page::Logs: draw_logs(c, mx, y + 6, mw, h - 6); break;
+    default:
+        if (overlay_ || rows_in_main()) draw_rows(c, rows_, true, mx, y + 6, mw, h - 8);
+        else {
+            const char* const note[] = {page_ == Page::Servers ? "Pick a server on the left to see its channels." : "Open a text channel to chat, or a voice channel to join the call.",
+                                        "Calls keep running when you go back to your game. Open the overlay to see who's there."};
+            draw_text_block(c, mx, y + 10, mw, h - 10, note, 2);
+        }
+    }
 
-    c.rect(0, H - bottom, W, 1, cLine);
-    c.text(pad, H - 20, 17, cDim, cut(c, 17, hints(), W - 2 * pad));
+    // The bar at the bottom
+    c.rect(x, H - kFoot, W - x, kFoot, cSide);
+    c.text(mx, H - 14, 16, cDim, cut(c, 16, hints(), mw));
 
     if (now_ < toast_until_ && !toast_.empty()) {
-        const int th = 44;
-        c.rect(pad, H - bottom - th - 8, W - 2 * pad, th, cSel);
-        c.rect(pad, H - bottom - th - 8, 4, th, cAccent);
-        c.text(pad + 16, H - bottom - 23, 17, cText, cut(c, 17, toast_, W - 2 * pad - 28));
+        const int th = 44, ty = H - kFoot - th - 10;
+        c.round_rect(mx, ty, mw, th, 8, cStage);
+        c.round_rect(mx, ty, 5, th, 2, cAccent);
+        c.text(mx + 18, ty + 28, 17, cText, cut(c, 17, toast_, mw - 30));
+    }
+}
+
+// The picture of a person or server, or the first letters of the name.
+void Ui::draw_icon(Canvas& c, PicKind kind, uint64_t id, const std::string& name, int x, int y, int size, int r)
+{
+    if (id) {
+        const uint64_t key = id * 2 + (kind == PicKind::Guild);
+        const size_t most = overlay_ ? 48 : 220;
+        auto it = pics_.find(key);
+        if (it == pics_.end() && pics_.size() < most) it = pics_.emplace(key, Pic{}).first;
+        if (it != pics_.end()) {
+            it->second.used = now_;
+            if (!it->second.px.empty()) {
+                c.picture(x, y, size, r, it->second.px.data(), overlay_ ? kPicSide * 2 / 3 : kPicSide);
+                return;
+            }
+        }
+    }
+    static const uint32_t tint[] = {0x5865F2FF, 0x3BA55DFF, 0xC27C0EFF, 0xD0488BFF, 0x2D8C9EFF, 0x9B59B6FF, 0x747F8DFF};
+    c.round_rect(x, y, size, size, r, kind == PicKind::Guild ? cSide : tint[(id >> 22) % 7]);
+    std::string s;
+    int letters = 0;
+    for (size_t i = 0; i < name.size() && letters < (kind == PicKind::Guild ? 3 : 1);) {
+        while (i < name.size() && (name[i] == ' ' || name[i] == '#' || name[i] == '.' || name[i] == '_')) ++i;
+        size_t e = i;
+        if (e < name.size()) ++e;
+        while (e < name.size() && (uint8_t(name[e]) & 0xC0) == 0x80) ++e;
+        std::string l = name.substr(i, e - i);
+        if (l.size() == 1 && l[0] >= 'a' && l[0] <= 'z') l[0] = char(l[0] - 32);
+        s += l;
+        ++letters;
+        while (i < name.size() && name[i] != ' ') ++i;
+    }
+    int fs = size * (letters > 2 ? 30 : letters > 1 ? 36 : 44) / 100;
+    c.text(x + (size - c.measure(fs, s)) / 2, y + size / 2 + fs * 36 / 100, fs, cWhite, s);
+}
+
+// The servers, down the left side.
+void Ui::draw_rail(Canvas& c, int w, int H)
+{
+    const int size = overlay_ ? 42 : 48, step = size + 10, x = (w - size) / 2;
+    c.rect(0, 0, w, H, cRail);
+    const bool home = page_ != Page::Channels && side_page() == Page::Servers;
+    c.round_rect(x, 10, size, size, home ? 14 : size / 2, home ? cAccent : cMain);
+    const int fs = size * 38 / 100;
+    c.text(x + (size - c.measure(fs, "NX")) / 2, 10 + size / 2 + fs * 36 / 100, fs, cWhite, "NX");
+    hits_.push_back({0, 0, w, size + 16, THome});
+    c.rect(x + 8, size + 20, size - 16, 2, cLine);
+    if (!up_ || !version_ok_ || st_.conn == Conn::NoToken) return;
+
+    // Keep the chosen one in view.
+    const uint64_t at = home && page_ == Page::Servers && size_t(cursor_) < rows_.size() && rows_[size_t(cursor_)].action == AGuild ? rows_[size_t(cursor_)].id : home ? 0 : guild_;
+    const int y0 = size + 30, h = H - y0, total = int(guilds_.size()) * step;
+    int y = 0;
+    for (auto& g : guilds_) {
+        if (g.id == at) {
+            if (y < rail_scroll_) rail_scroll_ = y;
+            if (y + step > rail_scroll_ + h) rail_scroll_ = y + step - h;
+        }
+        y += step;
+    }
+    if (rail_scroll_ > total - h) rail_scroll_ = total - h;
+    if (rail_scroll_ < 0) rail_scroll_ = 0;
+    c.clip(0, y0, w, h);
+    for (size_t i = 0; i < guilds_.size(); ++i) {
+        const auto& g = guilds_[i];
+        const int gy = y0 + int(i) * step - rail_scroll_;
+        if (gy + size <= y0 || gy >= H) continue;
+        const bool sel = g.id == at;
+        draw_icon(c, PicKind::Guild, g.id, g.name, x, gy, size, sel ? 14 : size / 2);
+        if (sel) c.round_rect(-4, gy + 6, 8, size - 12, 4, cWhite);
+        else if (g.unread) c.round_rect(-4, gy + size / 2 - 4, 8, 8, 4, cWhite);
+        if (st_.voice != VState::Idle && st_.voice_guild == g.id) {
+            c.disc(x + size - 6, gy + size - 6, 11, cRail);
+            c.disc(x + size - 6, gy + size - 6, 9, cGood);
+            c.symbol(Symbol::Speaker, x + size - 6, gy + size - 6, 11, cWhite, cGood);
+        }
+        if (gy >= y0) hits_.push_back({0, gy - 5, w, step, TRail + int(i)});
+    }
+    c.unclip();
+}
+
+// The app's second column: servers or channels, and who is signed in.
+void Ui::draw_side(Canvas& c, int x, int w, int H)
+{
+    c.rect(x, 0, w, H, cSide);
+    const Page p = side_page();
+    c.text(x + 16, kAppTop / 2 + 7, 19, cHead, cut(c, 19, p == Page::Channels ? guild_name_ : "Discord NX", w - 32));
+    c.rect(x, kAppTop - 1, w, 1, cRail);
+    const int foot = 64;
+    if (up_ && version_ok_) {
+        if (page_ == p && !rows_in_main()) draw_rows(c, rows_, true, x + 8, kAppTop + 6, w - 16, H - kAppTop - foot - 10);
+        else if (st_.conn != Conn::NoToken) {
+            std::vector<Row> side;
+            fill_rows(p, side);
+            draw_rows(c, side, false, x + 8, kAppTop + 6, w - 16, H - kAppTop - foot - 10);
+        }
+    }
+    const int y = H - foot;
+    c.rect(x, y, w, foot, 0x232428FF);
+    const std::string me = st_.self_name[0] ? st_.self_name : "Not signed in";
+    draw_icon(c, PicKind::User, st_.self_id, me, x + 12, y + 12, 40, 20);
+    const bool good = up_ && st_.conn == Conn::Online;
+    c.disc(x + 47, y + 47, 8, 0x232428FF);
+    c.disc(x + 47, y + 47, 6, good ? cGood : cWarn);
+    c.text(x + 64, y + 29, 17, cHead, cut(c, 17, me, w - 64 - 52));
+    c.text(x + 64, y + 49, 14, cDim, !up_ ? "Not running" : good ? "Online" : st_.conn == Conn::Connecting ? "Connecting" : "Offline");
+    if (up_ && st_.voice != VState::Idle) {
+        const bool off = st_.muted || st_.deafened;
+        c.symbol(off ? Symbol::MicOff : Symbol::Mic, x + w - 28, y + 32, 22, off ? cBad : cText, 0x232428FF);
+        hits_.push_back({x + w - 56, y, 56, foot, TMute});
     }
 }
 
@@ -740,85 +1059,226 @@ static void wrap(Canvas& c, int size, int width, const std::string& s, std::vect
     if (!line.empty() || out.empty()) out.push_back(line);
 }
 
-void Ui::draw_rows(Canvas& c, int x, int y, int w, int h)
+void Ui::draw_rows(Canvas& c, const std::vector<Row>& rows, bool active, int x, int y, int w, int h)
 {
     // Heights first, since notes can take several lines.
-    struct Box { int y, h; };
-    std::vector<Box> box(rows_.size());
-    std::vector<std::vector<std::string>> notes(rows_.size());
+    struct Box { int y, h; bool two; };
+    std::vector<Box> box(rows.size());
+    std::vector<std::vector<std::string>> notes(rows.size());
+    const bool big_icons = overlay_ && page_ == Page::Servers;
     int total = 0;
-    for (size_t i = 0; i < rows_.size(); ++i) {
-        int rh = 54;
-        if (rows_[i].kind == Row::Heading) rh = 40;
-        else if (rows_[i].kind == Row::Member) rh = 42;
-        else if (rows_[i].kind == Row::Info) {
-            wrap(c, 18, w - 16, rows_[i].label, notes[i]);
-            rh = 20 + 25 * int(notes[i].size());
+    for (size_t i = 0; i < rows.size(); ++i) {
+        const Row& r = rows[i];
+        int rh = r.action == AGuild ? (big_icons ? 58 : 48) : r.action == AText || r.action == AVoiceChan ? 42 : 48;
+        bool two = false;
+        if (r.kind == Row::Heading) rh = 38;
+        else if (r.kind == Row::Member) rh = 36;
+        else if (r.kind == Row::Info) {
+            wrap(c, 17, w - 16, r.label, notes[i]);
+            rh = 18 + 24 * int(notes[i].size());
         }
-        box[i] = {total, rh};
+        else if (r.kind == Row::Item && !r.value.empty() && c.measure(19, r.label) + c.measure(15, r.value) + 72 > w) two = true, rh = 60;
+        box[i] = {total, rh, two};
         total += rh;
     }
-    view_rows_ = h / 54;
-    // scroll_ is an extra offset in rows, only used below the last selectable entry
+    if (active) view_rows_ = h / 48;
+    // Keeps the selected entry in view. scroll_ is an extra offset, only used below the last one.
+    size_t at = 0;
+    if (active) at = size_t(cursor_);
+    else for (size_t i = 0; i < rows.size(); ++i)
+        if (rows[i].id && ((rows[i].action == AText && rows[i].id == channel_) || (rows[i].action == AVoiceChan && page_ == Page::Voice && rows[i].id == st_.voice_channel))) at = i;
     int off = 0;
-    if (total > h && !rows_.empty()) {
-        const Box& b = box[size_t(cursor_)];
+    if (total > h && at < rows.size()) {
+        const Box& b = box[at];
         off = b.y + b.h / 2 - h / 2;
-        if (scroll_ > 0) off += scroll_ * 42;
-        if (off > total - h) { off = total - h; }
+        if (active && scroll_ > 0) off += scroll_ * 42;
+        if (off > total - h) off = total - h;
         if (off < 0) off = 0;
     }
-    const int max_extra = total > h ? (total - h) / 42 + 1 : 0;
-    if (scroll_ > max_extra) scroll_ = max_extra;
-    if (scroll_ < 0) scroll_ = 0;
-    c.clip(0, y, c.width(), h);
-    for (size_t i = 0; i < rows_.size(); ++i) {
-        const Row& r = rows_[i];
-        const int ry = y + box[i].y - off, rh = box[i].h;
+    if (active) {
+        const int max_extra = total > h ? (total - h) / 42 + 1 : 0;
+        if (scroll_ > max_extra) scroll_ = max_extra;
+        if (scroll_ < 0) scroll_ = 0;
+    }
+    c.clip(x - 8 < 0 ? 0 : x - 8, y, w + 16, h);
+    for (size_t i = 0; i < rows.size(); ++i) {
+        const Row& r = rows[i];
+        const int ry = y + box[i].y - off, rh = box[i].h, mid = ry + rh / 2;
         if (ry + rh <= y || ry >= y + h) continue;
         if (r.kind == Row::Heading) {
-            c.text(x + 8, ry + 28, 15, cDim, cut(c, 15, r.label, w - 16));
-            c.rect(x, ry + rh - 3, w, 1, cLine);
+            c.text(x + 8, ry + 28, 14, cDim, cut(c, 14, r.label, w - 16));
             continue;
         }
         if (r.kind == Row::Info) {
-            for (size_t k = 0; k < notes[i].size(); ++k) c.text(x + 8, ry + 28 + 25 * int(k), 18, cDim, notes[i][k]);
+            for (size_t k = 0; k < notes[i].size(); ++k) c.text(x + 8, ry + 26 + 24 * int(k), 17, cDim, notes[i][k]);
             continue;
         }
-        const bool sel = int(i) == cursor_ && selectable(r.kind);
-        if (sel) {
-            c.rect(x, ry + 2, w, rh - 4, cSel);
-            c.rect(x, ry + 2, 4, rh - 4, cAccent);
+        if (r.kind == Row::Member) {
+            if (r.id) {
+                draw_icon(c, PicKind::User, r.id, r.label, x + 38, mid - 13, 26, 13);
+                if (r.flag) c.ring(x + 51, mid, 16, 2, cGood);
+            }
+            if (!r.value.empty()) c.symbol(r.value == "d" ? Symbol::EarsOff : Symbol::MicOff, x + w - 20, mid, 16, cDim, overlay_ ? cMain : cSide);
+            c.text(x + 74, mid + 6, 16, r.flag ? cHead : cDim, cut(c, 16, r.label, w - 74 - 40));
+            continue;
         }
-        int lx = x + 16;
-        if (r.flag) {
-            c.rect(lx, ry + rh / 2 - 4, 8, 8, cAccent);
-            lx += 18;
+        const bool sel = i == at && (active || rows[i].id);
+        if (sel) c.round_rect(x, ry + 2, w, rh - 4, 6, active ? cSel : cInput);
+        if (sel && active) c.round_rect(x, ry + 10, 4, rh - 20, 2, cAccent);
+        int lx = x + 14;
+        const bool strong = sel || r.flag;
+        if (r.action == AText) c.text(lx, mid + 8, 23, cDim, "#"), lx += 26;
+        else if (r.action == AVoiceChan || r.action == AVoicePage) c.symbol(Symbol::Speaker, lx + 9, mid, 18, r.action == AVoicePage ? r.vcolor : cDim, cSide), lx += 28;
+        else if (r.action == ASettings) c.symbol(Symbol::Gear, lx + 9, mid, 18, cDim, cSide), lx += 28;
+        else if (r.action == AGuild && big_icons) draw_icon(c, PicKind::Guild, r.id, r.label, lx, mid - 21, 42, sel ? 14 : 21), lx += 56;
+        if (r.flag && (r.action == AText || r.action == AGuild)) c.round_rect(x - 8, mid - 4, 8, 8, 4, cWhite);
+        else if (r.flag && r.action != AVoicePage) c.disc(lx + 4, mid, 4, cAccent), lx += 18;
+        if (box[i].two) {
+            c.text(lx, mid - 2, 18, cHead, cut(c, 18, r.label, x + w - 10 - lx));
+            c.text(lx, mid + 19, 14, r.vcolor, cut(c, 14, r.value, x + w - 10 - lx));
         }
-        int vw = 0;
-        const int size = r.kind == Row::Member ? 18 : 21;
-        if (r.kind == Row::Slider) {
-            const int bw = w > 700 ? 300 : 110;
-            const int max = r.action == AVolume ? 200 : 400;
-            vw = bw + 70;
-            c.rect(x + w - 12 - vw, ry + rh / 2 - 3, bw, 6, cLine);
-            c.rect(x + w - 12 - vw, ry + rh / 2 - 3, int(int64_t(bw) * int64_t(r.id) / max), 6, sel ? cAccent : cDim);
-            c.text(x + w - 12 - c.measure(17, r.value), ry + rh / 2 + 6, 17, cText, r.value);
+        else {
+            int vw = 0;
+            if (!r.value.empty()) {
+                vw = c.measure(15, r.value) + 10;
+                c.text(x + w - 2 - vw, mid + 6, 15, r.vcolor, r.value);
+            }
+            c.text(lx, mid + 7, 19, strong ? cHead : r.action == AText || r.action == AVoiceChan ? cDim : cText, cut(c, 19, r.label, x + w - 14 - vw - lx));
         }
-        else if (!r.value.empty()) {
-            vw = c.measure(17, r.value);
-            c.text(x + w - 12 - vw, ry + rh / 2 + 6, 17, r.vcolor, r.value);
-        }
-        c.text(lx, ry + rh / 2 + size / 3, size, cText, cut(c, size, r.label, x + w - 24 - vw - lx));
-        if (r.action == AMute && st_.voice == VState::Connected) // live microphone level
-            c.rect(x + 16, ry + rh - 8, (w - 32) * st_.mic_level / 100, 3, st_.sending ? cAccent : cDim);
-        if (selectable(r.kind) && ry >= y && ry + rh <= y + h) hits_.push_back({x, ry, w, rh, int(i)});
+        if (ry >= y && ry + rh <= y + h) hits_.push_back({x, ry, w, rh, active ? int(i) : TSide + int(i)});
     }
     c.unclip();
     if (total > h) {
         const int bar = h * h / total;
-        c.rect(x + w + 6, y + (h - bar) * off / (total - h), 4, bar, cLine);
+        c.round_rect(x + w + 2, y + (h - bar) * off / (total - h), 4, bar, 2, cRail);
     }
+}
+
+void Ui::draw_tile(Canvas& c, const VoiceRec& m, int x, int y, int w, int h)
+{
+    c.round_rect(x, y, w, h, 10, cSide);
+    if (m.speaking) {
+        c.round_rect(x, y, w, h, 10, cGood);
+        c.round_rect(x + 3, y + 3, w - 6, h - 6, 8, cSide);
+    }
+    const std::string name = std::string(m.name) + (m.self ? " (you)" : "");
+    int size = (w < h - 44 ? w : h - 44) - 20;
+    if (size > 128) size = 128;
+    if (size < 24) size = 24;
+    const int cx = x + w / 2, cy = y + (h - 26) / 2;
+    draw_icon(c, PicKind::User, m.id, m.name, cx - size / 2, cy - size / 2, size, size / 2);
+    if (m.speaking) c.ring(cx, cy, size / 2 + 7, 4, cGood);
+    if (m.muted || m.deafened) {
+        const int bx = cx + size * 36 / 100, by = cy + size * 36 / 100, r = size > 70 ? 16 : 12;
+        c.disc(bx, by, r + 3, cSide);
+        c.disc(bx, by, r, cBad);
+        c.symbol(m.deafened ? Symbol::EarsOff : Symbol::MicOff, bx, by, r * 5 / 4, cWhite, cBad);
+    }
+    const std::string s = cut(c, 16, name, w - 20);
+    c.text(cx - c.measure(16, s) / 2, y + h - 12, 16, m.speaking ? cHead : cText, s);
+}
+
+void Ui::draw_call(Canvas& c, int x, int y, int w, int h)
+{
+    c.rect(x, y, w, h, cStage);
+    const int controls = overlay_ ? 176 : 172, gap = overlay_ ? 8 : 12, note = 30;
+    const int gx = x + gap, gy = y + gap, gw = w - 2 * gap, gh = h - controls - note - gap;
+    const int most = overlay_ ? 8 : 12, n = int(members_.size());
+    call_pages_ = n > most ? (n + most - 1) / most : 1;
+    if (call_page_ >= call_pages_) call_page_ = 0;
+    const int first = call_page_ * most, shown = n - first < most ? n - first : most;
+    if (shown > 0) {
+        // The number of columns that gives the largest tiles.
+        int cols = 1, best = 0;
+        for (int k = 1; k <= shown && k <= 4; ++k) {
+            const int rows = (shown + k - 1) / k, tw = (gw - (k - 1) * gap) / k, th = (gh - (rows - 1) * gap) / rows, m = tw < th ? tw : th;
+            if (m > best) best = m, cols = k;
+        }
+        const int rows = (shown + cols - 1) / cols;
+        int tw = (gw - (cols - 1) * gap) / cols, th = (gh - (rows - 1) * gap) / rows;
+        if (tw > th * 2) tw = th * 2;
+        const int oy = gy + (gh - rows * th - (rows - 1) * gap) / 2;
+        for (int i = 0; i < shown; ++i) {
+            const int row = i / cols, in_row = row == rows - 1 ? shown - row * cols : cols;
+            const int ox = gx + (gw - in_row * tw - (in_row - 1) * gap) / 2;
+            draw_tile(c, members_[size_t(first + i)], ox + (i % cols) * (tw + gap), oy + row * (th + gap), tw, th);
+        }
+    }
+    std::string s;
+    uint32_t col = cDim;
+    if (st_.voice == VState::Joining) s = "Joining the call...";
+    else if (st_.voice != VState::Connected) s = "The connection dropped. Getting back in...", col = cWarn;
+    else if (st_.sound == 2) s = "The Switch won't play the call's sound right now. Still trying.", col = cWarn;
+    else if (st_.mic == Mic::Missing) s = overlay_ ? "To talk, plug in a headset with a microphone" : "To talk, plug a headset with a microphone into the headphone jack.", col = cWarn;
+    else if (n <= 1) s = "Nobody else is here yet";
+    else if (call_pages_ > 1) s = std::to_string(n) + " people, page " + std::to_string(call_page_ + 1) + " of " + std::to_string(call_pages_);
+    s = cut(c, 15, s, w - 24);
+    c.text(x + (w - c.measure(15, s)) / 2, y + h - controls - 8, 15, col, s);
+    draw_controls(c, x, y + h - controls, w);
+}
+
+void Ui::draw_controls(Canvas& c, int x, int y, int w)
+{
+    c.rect(x, y, w, 176, 0x232428FF);
+    if (rows_.size() != 6) return;
+    const int step = overlay_ ? w / 4 : 120, x0 = x + (w - 4 * step) / 2;
+    for (int i = 0; i < 4; ++i) {
+        const Row& r = rows_[size_t(i)];
+        const int cx = x0 + i * step + step / 2, cy = y + 38;
+        const bool off = r.action == AMute ? st_.muted || st_.deafened || st_.mic == Mic::Missing : r.action == ADeaf && st_.deafened;
+        const uint32_t bg = r.action == ALeave ? cBad : off ? cHead : cSel;
+        if (cursor_ == i) c.disc(cx, cy, 31, cWhite), c.disc(cx, cy, 29, 0x232428FF);
+        // The button fills up with the loudness of the microphone while it sends.
+        c.disc(cx, cy, 26, bg);
+        if (r.action == AMute && !off && st_.sending) c.ring(cx, cy, 26, 2 + st_.mic_level / 12, cGood);
+        const Symbol k = r.action == AMute ? (off ? Symbol::MicOff : Symbol::Mic) : r.action == ADeaf ? (off ? Symbol::EarsOff : Symbol::Ears) : r.action == ACallChat ? Symbol::Chat : Symbol::Leave;
+        c.symbol(k, cx, cy, 24, off ? cBad : cWhite, bg);
+        c.text(cx - c.measure(14, r.label) / 2, y + 86, 14, cursor_ == i ? cHead : cDim, r.label);
+        hits_.push_back({cx - step / 2, y, step, 92, i});
+    }
+    const int lw = 92, vw = 52, bw = overlay_ ? w - 40 - lw - vw : 300, sx = x + (w - lw - bw - vw) / 2;
+    for (int i = 4; i < 6; ++i) {
+        const Row& r = rows_[size_t(i)];
+        const int my = y + 112 + (i - 4) * 36, max = r.action == AVolume ? 200 : 400;
+        const int fill = int(int64_t(bw) * int64_t(r.id) / max);
+        const bool sel = cursor_ == i;
+        if (sel) c.round_rect(sx - 10, my - 16, lw + bw + vw + 20, 32, 6, cSel);
+        c.text(sx, my + 5, 15, sel ? cHead : cDim, r.label);
+        c.round_rect(sx + lw, my - 3, bw, 6, 3, sel ? cRail : cLine);
+        c.round_rect(sx + lw, my - 3, fill, 6, 3, cAccent);
+        c.disc(sx + lw + fill, my, 8, cWhite);
+        c.text(sx + lw + bw + vw - c.measure(15, r.value), my + 5, 15, cText, r.value);
+        hits_.push_back({sx, my - 16, lw + bw + vw, 32, i});
+    }
+}
+
+void Ui::draw_logs(Canvas& c, int x, int y, int w, int h)
+{
+    const auto st = logs ? logs->state() : LogShare::State::Off;
+    if (st != LogShare::State::Ready) {
+        const char* const why[] = {st == LogShare::State::NoNetwork ? "The Switch isn't on Wi-Fi. Connect it, then try again."
+                                   : st == LogShare::State::Expired ? "The code ran out. Press A for a new one."
+                                                                    : "Couldn't share the files right now. Try again.",
+                                   "The same files are on the SD card, in config/discordnx and atmosphere/crash_reports."};
+        draw_text_block(c, x, y, w, h, why, 2);
+        return;
+    }
+    const int n = logs->qr_size() + 8; // with the quiet edge that scanners need
+    int cell = (overlay_ ? w : h - 190) / n;
+    if (cell > 8) cell = 8;
+    const int side = cell * n, qx = x + (w - side) / 2, qy = y + 8;
+    c.rect(qx, qy, side, side, cWhite);
+    for (int j = 0; j < logs->qr_size(); ++j)
+        for (int i = 0; i < logs->qr_size();) {
+            int e = i;
+            while (e < logs->qr_size() && logs->qr_dark(e, j)) ++e;
+            if (e > i) c.rect(qx + (i + 4) * cell, qy + (j + 4) * cell, (e - i) * cell, cell, 0x000000FF);
+            i = e > i ? e : i + 1;
+        }
+    const std::string got = logs->served() ? "Sent. You can go back now." : "Scan it with a phone on the same Wi-Fi to get one text file with the logs.";
+    const char* const info[] = {got.c_str(), logs->has_report() ? "A crash report is in it." : "There's no crash report, only the logs.",
+                                "It works only while this page is open. Your token and messages aren't in the file."};
+    draw_text_block(c, x, qy + side + 4, w, h - side - 12, info, 3);
 }
 
 void Ui::draw_text_block(Canvas& c, int x, int y, int w, int h, const char* const* lines, size_t n)
@@ -846,13 +1306,13 @@ void Ui::layout_chat(Canvas& c, int width)
     std::vector<std::string> out;
     const Msg* prev = nullptr;
     for (auto& m : msgs_) {
-        if (!prev || prev->author != m.author || m.time - prev->time > 300) {
-            if (prev) lines_.push_back({"", 2, false});
-            lines_.push_back({m.author + "\n" + hhmm(m.time), 1, m.mine});
+        if (!prev || prev->from != m.from || prev->author != m.author || m.time - prev->time > 300) {
+            if (prev) lines_.push_back({"", 2, false, 0});
+            lines_.push_back({m.author + "\n" + hhmm(m.time), 1, m.mine, m.from});
         }
         out.clear();
-        wrap(c, 19, width, m.text, out);
-        for (auto& s : out) lines_.push_back({s, 0, m.mine});
+        wrap(c, 18, width, m.text, out);
+        for (auto& s : out) lines_.push_back({s, 0, m.mine, 0});
         prev = &m;
     }
 }
@@ -860,32 +1320,43 @@ void Ui::layout_chat(Canvas& c, int width)
 void Ui::draw_chat(Canvas& c, int x, int y, int w, int h)
 {
     static constexpr int lh = 26;
-    layout_chat(c, w);
-    if (lines_.empty()) {
-        c.text(x + 8, y + 30, 18, cDim, st_.loading_messages || st_.channel != channel_ ? "Loading messages..." : "No messages here yet");
-    }
+    const int icon = overlay_ ? 36 : 42, left = icon + 14, box = 54;
+    layout_chat(c, w - left);
+    h -= box;
+    if (lines_.empty()) c.text(x + 8, y + 36, 18, cDim, st_.loading_messages || st_.channel != channel_ ? "Loading messages..." : "No messages here yet");
     const int vis = h / lh, n = int(lines_.size());
     view_lines_ = vis;
     const int max = n > vis ? n - vis : 0;
     if (chat_scroll_ > max) chat_scroll_ = max;
     int first = n - vis - chat_scroll_;
     if (first < 0) first = 0;
-    c.clip(0, y, c.width(), h);
-    for (int i = first; i < n && i < first + vis; ++i) {
+    // The newest message sits at the bottom, next to the box to write in.
+    const int y0 = n < vis ? y + (vis - n) * lh + (h - vis * lh) : y + (h - vis * lh);
+    c.clip(x, y, w, h);
+    for (int i = first > 0 ? first - 1 : 0; i < n && i < first + vis; ++i) {
         const Line& l = lines_[size_t(i)];
-        const int by = y + (i - first) * lh + 19;
+        const int by = y0 + (i - first) * lh + 19;
         if (l.kind == 1) {
             const size_t k = l.s.find('\n');
-            const std::string a = cut(c, 17, l.s.substr(0, k), w - 110);
-            c.text(x, by, 17, l.mine ? cAccent : 0x8FB8F2FF, a);
-            c.text(x + c.measure(17, a) + 12, by, 14, cDim, l.s.substr(k + 1));
+            const std::string who = l.s.substr(0, k);
+            draw_icon(c, PicKind::User, l.from, who, x, by - 14, icon, icon / 2);
+            const std::string a = cut(c, 18, who, w - left - 90);
+            c.text(x + left, by, 18, l.mine ? 0xA5B0FFFF : cHead, a);
+            c.text(x + left + c.measure(18, a) + 10, by, 13, cDim, l.s.substr(k + 1));
         }
-        else if (l.kind == 0) c.text(x, by, 19, cText, l.s);
+        else if (l.kind == 0) c.text(x + left, by, 18, cText, l.s);
     }
     c.unclip();
+    const int iy = y + h + 6;
+    c.round_rect(x, iy, w, 42, 8, cInput);
+    const std::string s = "\uE0E0  Message #" + channel_name_;
+    c.text(x + 14, iy + 27, 17, typed_.empty() ? cDim : cText, cut(c, 17, typed_.empty() ? s : typed_, w - 28));
+    hits_.push_back({x, iy, w, 42, TOpen});
     if (chat_scroll_ > 0) {
-        c.rect(x + w / 2 - 90, y + h - 28, 180, 26, cSel);
-        c.text(x + w / 2 - c.measure(15, "Newer messages below") / 2, y + h - 10, 15, cAccent, "Newer messages below");
+        const char* const m = "Newer messages below";
+        const int bw = c.measure(15, m) + 28;
+        c.round_rect(x + (w - bw) / 2, y + h - 30, bw, 28, 14, cAccent);
+        c.text(x + (w - bw) / 2 + 14, y + h - 11, 15, cWhite, m);
     }
 }
 
@@ -896,25 +1367,25 @@ void Ui::draw_keyboard(Canvas& c, int x, int y, int w, int h)
     std::vector<std::string> out;
     wrap(c, 19, w - 20, typed_ + "_", out);
     const int box = kt - y - 12, vis = (box - 14) / 26;
-    c.rect(x, y, w, box, cKey);
+    c.rect(x, y, w, box, cRail);
     size_t from = out.size() > size_t(vis) ? out.size() - size_t(vis) : 0;
     for (size_t i = from; i < out.size(); ++i) c.text(x + 10, y + 28 + int(i - from) * 26, 19, cText, out[i]);
     for (int r = 0; r < 4; ++r)
         for (int k = 0; k < kCols; ++k) {
             const int px = x + k * kw, py = kt + r * (kh + 4);
             const bool sel = kx_ == k && ky_ == r;
-            c.rect(px + 1, py, kw - 2, kh, sel ? cAccent : cKey);
+            c.rect(px + 1, py, kw - 2, kh, sel ? cAccent : cInput);
             const std::string s(1, kKeys[layer_][r][k]);
-            c.text(px + (kw - c.measure(22, s)) / 2, py + kh / 2 + 8, 22, sel ? 0x0B1510FF : cText, s);
-            hits_.push_back({px, py, kw, kh, 1000 + r * kCols + k});
+            c.text(px + (kw - c.measure(22, s)) / 2, py + kh / 2 + 8, 22, sel ? cWhite : cText, s);
+            hits_.push_back({px, py, kw, kh, TKey + r * kCols + k});
         }
     static const char* const wide[5] = {"Shift", "Space", "Space", "Erase", "Send"};
     for (int k = 0; k < 5; ++k) {
         const int px = x + 2 * k * kw, py = kt + 4 * (kh + 4);
         const bool sel = ky_ == 4 && kx_ / 2 == k;
-        c.rect(px + 1, py, 2 * kw - 2, kh, sel ? cAccent : cKey);
-        c.text(px + (2 * kw - c.measure(17, wide[k])) / 2, py + kh / 2 + 6, 17, sel ? 0x0B1510FF : k == 0 && layer_ ? cAccent : cText, wide[k]);
-        hits_.push_back({px, py, 2 * kw, kh, 1000 + 4 * kCols + 2 * k});
+        c.rect(px + 1, py, 2 * kw - 2, kh, sel ? cAccent : cInput);
+        c.text(px + (2 * kw - c.measure(17, wide[k])) / 2, py + kh / 2 + 6, 17, sel ? cWhite : k == 0 && layer_ ? cAccent : cText, wide[k]);
+        hits_.push_back({px, py, 2 * kw, kh, TKey + 4 * kCols + 2 * k});
     }
 }
 

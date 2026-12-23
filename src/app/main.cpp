@@ -66,6 +66,8 @@ int main(int, char**)
 
         NxApi api;
         Ui ui(api, false);
+        LogShare logs("sdmc:");
+        nx_logs_begin(ui, logs, "app");
         ui.system_keyboard = keyboard;
         ui.local_time = nx_local_time;
         bool was_touching = false;
@@ -98,6 +100,7 @@ int main(int, char**)
             ui.draw(canvas);
             framebufferEnd(&fb);
         }
+        nx_logs_end(logs, "app");
         framebufferClose(&fb);
     }
     timeExit();

@@ -1,6 +1,7 @@
 #include "dave_mgr.h"
 #include <mls/crypto.h>
 #include <dave/logger.h>
+#include <algorithm>
 #include <cstring>
 
 namespace dave = discord::dave;
@@ -90,6 +91,7 @@ void DaveMgr::on_prepare_transition(u16 id, u16 version)
 // Receivers switch as soon as the new keys exist; the sender waits for the execute message.
 void DaveMgr::prepare(u16 id, u16 version)
 {
+    last_transition_ = id;
     for (u64 u : users_) setup_receiver(u, version);
     if (id == 0) {
         execute(version);
@@ -145,6 +147,11 @@ void DaveMgr::recover(u16 id)
     init_group(version_ ? version_ : 1);
 }
 
+void DaveMgr::rejoin_group()
+{
+    if (version_) recover(last_transition_);
+}
+
 void DaveMgr::on_binary(u8 op, const u8* p, size_t n)
 {
     switch (op) {
@@ -193,6 +200,21 @@ int DaveMgr::encrypt(u32 ssrc, const u8* in, size_t n, u8* out, size_t cap)
     if (enc_->GetMaxCiphertextByteSize(dave::MediaType::Audio, n) > cap) return -1;
     auto r = enc_->Encrypt(dave::MediaType::Audio, ssrc, dave::MakeArrayView(in, n), dave::MakeArrayView(out, cap), &w);
     return r == dave::IEncryptor::Success ? int(w) : -1;
+}
+
+u64 DaveMgr::identify(const u8* in, size_t n, u8* out, size_t cap, int& len, const std::vector<u64>& known)
+{
+    std::vector<u64> ids;
+    {
+        Lock l(media_);
+        for (auto& d : dec_)
+            if (std::find(known.begin(), known.end(), d.first) == known.end()) ids.push_back(d.first);
+    }
+    if (ids.size() == 1 && !e2ee_) { len = decrypt(ids[0], in, n, out, cap); return len > 0 ? ids[0] : 0; }
+    if (!e2ee_) return 0; // without the call's own keys there is no proof of who it is
+    for (u64 id : ids)
+        if ((len = decrypt(id, in, n, out, cap)) > 0) return id;
+    return 0;
 }
 
 int DaveMgr::decrypt(u64 user, const u8* in, size_t n, u8* out, size_t cap)

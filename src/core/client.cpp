@@ -36,6 +36,7 @@ std::string clean_token(const std::string& raw)
 Client::Client(ClientConfig cfg) : cfg_(std::move(cfg))
 {
     http_.set_host(cfg_.api_host, cfg_.api_port);
+    pic_http_.set_host(cfg_.pic_host, cfg_.api_port);
 }
 
 Client::~Client() { stop(); }
@@ -85,18 +86,40 @@ void Client::queue_gw(const std::string& s)
 
 // ---- names and messages ----
 
-void Client::remember_user(u64 id, const std::string& name)
+Client::PicHash Client::PicHash::parse(const std::string& s)
+{
+    PicHash h;
+    const size_t at = s.compare(0, 2, "a_") == 0 ? 2 : 0;
+    if (s.size() != at + 32) return h;
+    for (size_t i = 0; i < 32; ++i) {
+        const char c = s[at + i];
+        const int v = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+        if (v < 0) return PicHash{};
+        h.b[i / 2] = u8(h.b[i / 2] << 4 | v);
+    }
+    h.kind = at ? 2 : 1;
+    return h;
+}
+
+std::string Client::PicHash::text() const
+{
+    std::string s = kind == 2 ? "a_" : "";
+    for (u8 x : b) { s += "0123456789abcdef"[x >> 4]; s += "0123456789abcdef"[x & 15]; }
+    return s;
+}
+
+void Client::remember_user(u64 id, const std::string& name, const std::string& avatar)
 {
     if (!id || name.empty()) return;
     std::string n = utf8_clean(name.data(), name.size(), false);
     utf8_cut(n, 60);
     if (n.empty()) return;
     for (auto& u : users_)
-        if (u.first == id) { u.second = n; return; }
+        if (u.id == id) { u.name = n; u.pic = PicHash::parse(avatar); return; }
     if (users_.size() >= kMaxUsers) {
         // forget someone who isn't in a call
         for (auto it = users_.begin(); it != users_.end(); ++it) {
-            u64 uid = it->first;
+            u64 uid = it->id;
             if (std::none_of(vstates_.begin(), vstates_.end(), [&](const VState_& v) { return v.user == uid; })) {
                 users_.erase(it);
                 break;
@@ -104,13 +127,13 @@ void Client::remember_user(u64 id, const std::string& name)
         }
         if (users_.size() >= kMaxUsers) return;
     }
-    users_.emplace_back(id, n);
+    users_.push_back({id, n, PicHash::parse(avatar)});
 }
 
 std::string Client::user_name(u64 id)
 {
     for (auto& u : users_)
-        if (u.first == id) return u.second;
+        if (u.id == id) return u.name;
     return "Someone";
 }
 
@@ -124,6 +147,7 @@ void Client::MsgBuild::on(JsonReader& r, const char* base, JType t, const std::s
         else if (r.at(base, "author.id")) { author = parse_u64(v.data(), v.size()); has_author = true; }
         else if (r.at(base, "author.username")) username = v;
         else if (r.at(base, "author.global_name")) global = v;
+        else if (r.at(base, "author.avatar")) avatar = v.substr(0, 40);
         else if (r.at(base, "member.nick")) nick = v;
         else if (r.at(base, "attachments.#.filename")) { if (files.size() < 4) files.push_back(v.substr(0, 60)); }
         else if (!mentions.empty()) {
@@ -147,11 +171,13 @@ Client::Message Client::finish(MsgBuild& b)
 {
     Message m;
     m.id = b.id;
+    m.author_id = b.author;
     m.mine = b.author == self_;
     std::string a = !b.nick.empty() ? b.nick : !b.global.empty() ? b.global : b.username;
     m.author = utf8_clean(a.data(), a.size(), false);
     utf8_cut(m.author, 60);
     if (m.author.empty()) m.author = "Someone";
+    remember_user(b.author, m.author, b.avatar);
 
     // Turn <@id>, <#id>, <:name:id> and <t:...> into something readable.
     std::string t;
@@ -265,6 +291,8 @@ void Client::gw_main(void* p)
 
 void Client::run_gateway()
 {
+    // Someone in a call is waiting, so the pauses between tries stay short.
+    auto patience = [this] { Lock l(m_); return want_channel_ ? 3 : 6; };
     int fails = 0;
     while (!stop_) {
         if (reload_) {
@@ -331,7 +359,7 @@ void Client::run_gateway()
                 logf("gateway address: status %d", res.status);
                 url.clear();
                 ++fails;
-                u32 w = u32(1000 << (fails < 6 ? fails : 6));
+                u32 w = u32(1000 << std::min(fails, patience()));
                 if (res.retry_after * 1000 > w) w = res.retry_after < 3600 ? u32(res.retry_after * 1000) : 3600000;
                 wait_or_stop(w);
                 continue;
@@ -402,7 +430,7 @@ void Client::run_gateway()
         }
         u8 rnd = 0;
         RAND_bytes(&rnd, 1);
-        const u32 base = u32(1000 << (fails < 6 ? fails - 1 : 6));
+        const u32 base = u32(1000 << std::min(fails - 1, patience()));
         // keep an ongoing call alive while the main connection comes back
         const u64 end = now_ms() + base + rnd * 4u;
         while (now_ms() < end && !stop_ && !reload_) {
@@ -416,6 +444,7 @@ void Client::gateway_session(WebSocket& ws)
 {
     hb_interval_ = 0;
     hb_acked_ = true;
+    probe_now_ = false;
     close_ws_ = false;
     in_ = Incoming();
     const u64 began = now_ms();
@@ -464,6 +493,12 @@ void Client::gateway_session(WebSocket& ws)
             if (!ws.send_text(s)) return;
         if (!ws.poll(50, data)) return;
         const u64 t = now_ms();
+        if (probe_now_ && hb_interval_ && hb_acked_) { // ask for a sign of life now, and expect it soon
+            probe_now_ = false;
+            hb_acked_ = false;
+            hb_next_ = t + 8000;
+            if (!ws.send_text("{\"op\":1,\"d\":" + (seq_ < 0 ? std::string("null") : std::to_string(seq_)) + "}")) return;
+        }
         if (hb_interval_ && t >= hb_next_) {
             if (!hb_acked_) { logf("gateway heartbeat lost"); return; }
             hb_acked_ = false;
@@ -514,6 +549,7 @@ void Client::on_event(JsonReader& r, JType t, const std::string& v)
         if (r.at(base, "user.id")) u.id = num();
         else if (r.at(base, "user.username")) u.username = v;
         else if (r.at(base, "user.global_name")) u.global = v;
+        else if (r.at(base, "user.avatar")) u.avatar = v.substr(0, 40);
         else if (r.at(base, "nick")) u.nick = v;
     };
     switch (x.ev) {
@@ -521,15 +557,17 @@ void Client::on_event(JsonReader& r, JType t, const std::string& v)
         if (str && r.at("d.user.id")) x.me.id = num();
         else if (str && r.at("d.user.username")) x.me.username = v;
         else if (str && r.at("d.user.global_name")) x.me.global = v;
+        else if (str && r.at("d.user.avatar")) x.me.avatar = v.substr(0, 40);
         else if (str && r.at("d.session_id")) x.session = v;
         else if (str && r.at("d.resume_gateway_url")) x.url = v;
-        else if (str && r.at("d.guilds.#.id") && x.guilds.size() < kMaxGuilds) x.guilds.push_back({num(), ""});
+        else if (str && r.at("d.guilds.#.id") && x.guilds.size() < kMaxGuilds) x.guilds.push_back({num(), "", {}});
         break;
     case Ev::GuildCreate:
     case Ev::GuildUpdate:
     case Ev::GuildDelete:
         if (str && r.at("d.id")) x.id = num();
         else if (str && r.at("d.name")) x.name = v;
+        else if (str && r.at("d.icon")) x.icon = v.substr(0, 40);
         else if (t == JType::True && r.at("d.unavailable")) x.unavailable = true;
         else if (x.ev != Ev::GuildCreate) break;
         else if (r.under("d.voice_states")) {
@@ -637,6 +675,7 @@ void Client::apply_dispatch()
         std::string n = x.me.best();
         self_name_ = utf8_clean(n.data(), n.size(), false);
         utf8_cut(self_name_, 60);
+        remember_user(self_, n, x.me.avatar);
         session_ = x.session;
         resume_url_ = x.url;
         can_resume_ = !session_.empty();
@@ -646,7 +685,7 @@ void Client::apply_dispatch()
         guilds_ = std::move(x.guilds);
         for (auto& g : guilds_)
             for (auto& o : old)
-                if (o.id == g.id) g.name = o.name;
+                if (o.id == g.id) { g.name = o.name; g.icon = o.icon; }
         vstates_.clear();
         gwq_.clear();
         conn_ = Conn::Online;
@@ -654,7 +693,7 @@ void Client::apply_dispatch()
         ++rev_g_, ++rev_v_;
         logf("online, %u servers", unsigned(guilds_.size()));
         // A new session forgets the call: ask for it again.
-        if (want_channel_) want_changed_ = true;
+        if (want_channel_) want_changed_ = v_leave_first_ = true;
         v_session_.clear();
         v_token_.clear();
         v_joined_channel_ = 0;
@@ -673,16 +712,16 @@ void Client::apply_dispatch()
         auto it = std::find_if(guilds_.begin(), guilds_.end(), [&](const Guild& g) { return g.id == x.id; });
         if (it == guilds_.end()) {
             if (guilds_.size() >= kMaxGuilds) break;
-            guilds_.push_back({x.id, n});
+            guilds_.push_back({x.id, n, PicHash::parse(x.icon)});
         }
-        else if (!n.empty()) it->name = n;
+        else if (!n.empty()) { it->name = n; it->icon = PicHash::parse(x.icon); }
         if (x.unavailable) { ++rev_g_; break; }
         del_guild_states(x.id);
         for (auto& v : x.vs) {
             if (!v.channel || !v.user || vstates_.size() >= kMaxVStates) continue;
             vstates_.push_back({x.id, v.channel, v.user, v.mute, v.deaf});
             for (auto& u : x.users)
-                if (u.id == v.user) remember_user(u.id, u.best());
+                if (u.id == v.user) remember_user(u.id, u.best(), u.avatar);
         }
         ++rev_g_, ++rev_v_;
         break;
@@ -692,6 +731,7 @@ void Client::apply_dispatch()
             if (g.id == x.id && !x.name.empty()) {
                 g.name = utf8_clean(x.name.data(), x.name.size(), false);
                 utf8_cut(g.name, 90);
+                g.icon = PicHash::parse(x.icon);
                 ++rev_g_;
             }
         break;
@@ -731,7 +771,7 @@ void Client::apply_dispatch()
         if (v.channel && vstates_.size() < kMaxVStates) {
             vstates_.push_back({x.guild, v.channel, v.user, v.mute, v.deaf});
             x.users[0].id = v.user;
-            remember_user(v.user, x.users[0].best());
+            remember_user(v.user, x.users[0].best(), x.users[0].avatar);
         }
         ++rev_v_;
         if (v.user != self_ || x.guild != v_joined_guild_) break;
@@ -803,6 +843,8 @@ void Client::voice_reset(const std::string& why)
     v_joined_guild_ = v_joined_channel_ = 0;
     v_deadline_ = v_retry_at_ = 0;
     v_retries_ = 0;
+    v_lost_.clear();
+    v_probe_ = false;
     if (!why.empty()) toast(why);
 }
 
@@ -821,11 +863,12 @@ void Client::voice_tick()
     }
     if (changed) {
         drop_voice();
-        if (v_joined_guild_ && (!c || v_joined_guild_ != g)) queue_gw(voice_op(v_joined_guild_, 0));
+        if (v_joined_guild_ && (!c || v_joined_guild_ != g || v_leave_first_)) queue_gw(voice_op(v_joined_guild_, 0));
         v_session_.clear();
         v_token_.clear();
         v_joined_channel_ = 0;
         v_retry_at_ = 0;
+        v_leave_first_ = false;
         v_joined_guild_ = c ? g : 0;
         if (c) {
             queue_gw(voice_op(g, c));
@@ -840,7 +883,9 @@ void Client::voice_tick()
     if (!c) return;
     const u64 t = now_ms();
     if (v_retry_at_) {
-        if (t < v_retry_at_ || !online) return;
+        // After a failure the line itself may be gone while this side doesn't know it yet.
+        if (t < v_retry_at_ || !online || (v_probe_ && !hb_acked_)) return;
+        v_probe_ = false;
         v_retry_at_ = 0;
         v_joined_guild_ = g;
         queue_gw(voice_op(g, c));
@@ -855,7 +900,7 @@ void Client::voice_tick()
         have = voice_ != nullptr;
         if (have) {
             st = voice_->status();
-            if (st == Voice::Status::Rejoin || st == Voice::Status::Ended) err = voice_->error();
+            if (st == Voice::Status::Rejoin || st == Voice::Status::Ended || st == Voice::Status::Lost) err = voice_->error();
         }
     }
     if (!have) {
@@ -876,12 +921,21 @@ void Client::voice_tick()
         }
         else if (v_deadline_ && t > v_deadline_) {
             queue_gw(voice_op(g, 0));
-            voice_reset("Couldn't join. The call may be full, or the bot isn't allowed to connect");
+            logf("no answer to the request to join");
+            voice_reset(!v_lost_.empty() ? v_lost_ : "Couldn't join. The call may be full, or the bot isn't allowed to connect");
         }
         return;
     }
     if (st == Voice::Status::Connected) {
         v_retries_ = 0;
+        v_lost_.clear();
+        return;
+    }
+    if (st == Voice::Status::Lost) {
+        // When we were moved, or the call changed servers, Discord sends the new address by itself.
+        drop_voice();
+        v_lost_ = err;
+        v_deadline_ = t + 8000;
         return;
     }
     if (st == Voice::Status::Ended) {
@@ -901,6 +955,10 @@ void Client::voice_tick()
         v_token_.clear();
         v_joined_channel_ = 0;
         v_retry_at_ = t + 1000u * u32(v_retries_);
+        if (online && hb_interval_) {
+            v_probe_ = true;
+            probe_now_ = true;
+        }
     }
 }
 
@@ -934,12 +992,30 @@ void Client::run_rest()
         {
             std::unique_lock<std::mutex> l(m_);
             job_running_ = false;
-            while (jobs_.empty() && !stop_) cv_.wait(l);
+            auto pic_waits = [&] { return std::any_of(pics_.begin(), pics_.end(), [](const Pic& p) { return p.state == PicState::Pending && p.retry <= now_ms(); }); };
+            while (jobs_.empty() && !stop_ && !pic_waits()) {
+                l.unlock();
+                pic_http_.close(); // nothing left to fetch: give the memory back
+                l.lock();
+                if (jobs_.empty() && !stop_ && !pic_waits()) cv_.wait(l);
+            }
             if (stop_) break;
+            if (jobs_.empty()) { // pictures only when nobody waits for anything else
+                l.unlock();
+                try {
+                    do_pic();
+                }
+                catch (const std::exception&) {
+                    logf("no memory for a picture");
+                    pic_http_.close();
+                }
+                continue;
+            }
             j = std::move(jobs_.front());
             jobs_.pop_front();
             job_running_ = true;
         }
+        if (j.t == JobT::Shot || j.t == JobT::Install) pic_http_.close();
         try {
             switch (j.t) {
             case JobT::Channels: do_channels(j.id); break;
@@ -1157,6 +1233,82 @@ void Client::do_shot(u64 channel)
     toast(res.status == 200 ? "Screenshot sent" : "Not sent. " + explain(res));
 }
 
+// ---- pictures ----
+
+static constexpr size_t kMaxPics = 8;           // the app and the overlay keep their own copies
+static constexpr size_t kMaxPicFile = 96 * 1024;
+
+// caller holds m_
+PicState Client::get_pic(PicKind k, u64 id, u8* px)
+{
+    PicHash h;
+    if (k == PicKind::User) {
+        for (auto& u : users_)
+            if (u.id == id) h = u.pic;
+    }
+    else
+        for (auto& g : guilds_)
+            if (g.id == id) h = g.icon;
+    if (!h.kind) return PicState::None;
+    for (auto& p : pics_)
+        if (p.id == id && p.kind == k && p.hash == h) {
+            p.used = now_ms();
+            if (p.state == PicState::Ready) memcpy(px, p.px.data(), p.px.size() * 2);
+            return p.state;
+        }
+    if (pics_.size() >= kMaxPics) {
+        auto old = pics_.end();
+        for (auto it = pics_.begin(); it != pics_.end(); ++it)
+            if (it->state != PicState::Pending && (old == pics_.end() || it->used < old->used)) old = it;
+        // Those still on their way go first, unless nobody asks for them any more.
+        if (old == pics_.end())
+            for (auto it = pics_.begin(); it != pics_.end(); ++it)
+                if (now_ms() - it->used > 3000) old = it;
+        if (old == pics_.end()) return PicState::Pending;
+        pics_.erase(old);
+    }
+    pics_.push_back({k, id, h, PicState::Pending, now_ms(), 0, {}});
+    cv_.notify_all();
+    return PicState::Pending;
+}
+
+bool Client::do_pic()
+{
+    PicKind kind;
+    u64 id;
+    PicHash hash;
+    {
+        Lock l(m_);
+        auto it = std::find_if(pics_.begin(), pics_.end(), [](const Pic& p) { return p.state == PicState::Pending && p.retry <= now_ms(); });
+        if (it == pics_.end()) return false;
+        kind = it->kind;
+        id = it->id;
+        hash = it->hash;
+        it->state = PicState::None; // stays so when anything below fails
+    }
+    std::string file;
+    bool big = false;
+    // Every part of the address is made here: a number, hex digits and fixed text.
+    const HttpResult r = pic_http_.request("GET", std::string(kind == PicKind::User ? "/avatars/" : "/icons/") + to_str(id) + "/" + hash.text() + ".png?size=128",
+        "", nullptr, "", nullptr, 0, "", [&](const char* p, size_t n) {
+            if (pic_http_.status() != 200) return;
+            if (file.size() + n > kMaxPicFile) { big = true; pic_http_.abort(); return; }
+            if (file.capacity() < file.size() + n) file.reserve(file.size() + n + 8192);
+            file.append(p, n);
+        }, &stop_);
+    std::vector<u16> px;
+    const bool ok = r.status == 200 && !big &&
+                    png_thumbnail(reinterpret_cast<const u8*>(file.data()), file.size(), kPicSide, kind == PicKind::User ? 0x2B2D31 : 0x313338, px);
+    if (!ok && r.status != 404) logf("picture not usable, status %d, %u bytes", r.status, unsigned(file.size()));
+    Lock l(m_);
+    for (auto& p : pics_)
+        if (p.id == id && p.kind == kind && p.hash == hash) {
+            p.state = ok ? PicState::Ready : PicState::None;
+            p.px = std::move(px);
+        }
+    return true;
+}
+
 // ---- updates ----
 
 void Client::do_check(bool asked)
@@ -1235,6 +1387,7 @@ u32 Client::handle(u32 cmd, const u8* in, size_t n, u8* out, size_t cap, size_t&
                     s.mic_level = u8(voice_->mic_level());
                     s.sending = voice_->sending();
                     s.e2ee = voice_->e2ee();
+                    s.sound = u8(voice_->sound_state());
                 }
             }
             Lock l(m_);
@@ -1248,6 +1401,7 @@ u32 Client::handle(u32 cmd, const u8* in, size_t n, u8* out, size_t cap, size_t&
             s.channel = open_channel_;
             s.voice_guild = want_guild_;
             s.voice_channel = want_channel_;
+            s.self_id = self_;
             if (want_channel_ && (s.voice == VState::Idle || want_changed_)) s.voice = VState::Joining;
             if (!want_channel_) s.voice = VState::Idle;
             s.conn = conn_;
@@ -1353,6 +1507,7 @@ u32 Client::handle(u32 cmd, const u8* in, size_t n, u8* out, size_t cap, size_t&
                 size_t need = sizeof mh + m.author.size() + m.text.size();
                 if (at + need > cap) break;
                 mh.id = m.id;
+                mh.author = m.author_id;
                 mh.unix_time = u32(((m.id >> 22) + 1420070400000ULL) / 1000);
                 mh.author_len = u16(m.author.size());
                 mh.text_len = u16(m.text.size());
@@ -1494,6 +1649,16 @@ u32 Client::handle(u32 cmd, const u8* in, size_t n, u8* out, size_t cap, size_t&
             return 0;
         }
         case Cmd::Quit: quit_ = true; return 0;
+        case Cmd::GetPic: {
+            PicIn a;
+            if (!take(in, n, a) || u32(a.kind) > 1) return Bad;
+            if (cap < sizeof(PicOut) + kPicSide * kPicSide * 2) return NoRoom;
+            Lock l(m_);
+            const PicOut o{get_pic(a.kind, a.id, out + sizeof(PicOut)), 0};
+            memcpy(out, &o, sizeof o);
+            out_len = sizeof o + (o.state == PicState::Ready ? kPicSide * kPicSide * 2 : 0);
+            return 0;
+        }
         case Cmd::GetLog: {
             std::string s = log_text();
             size_t k = s.size() < cap ? s.size() : cap;

@@ -2,11 +2,7 @@
 """Writes src/core/roots.h from Mozilla's root list as packaged by the OS."""
 import base64, glob, os, sys, re
 src = sys.argv[1]
-want = """GTS_Root_R1 GTS_Root_R2 GTS_Root_R3 GTS_Root_R4 GlobalSign_Root_CA GlobalSign_Root_CA_-_R3 GlobalSign_Root_CA_-_R6
-GlobalSign_ECC_Root_CA_-_R5 GlobalSign_Root_R46 GlobalSign_Root_E46 ISRG_Root_X1 ISRG_Root_X2 DigiCert_Global_Root_CA
-DigiCert_Global_Root_G2 DigiCert_Global_Root_G3 USERTrust_RSA_Certification_Authority USERTrust_ECC_Certification_Authority
-Sectigo_Public_Server_Authentication_Root_R46 Sectigo_Public_Server_Authentication_Root_E46 Baltimore_CyberTrust_Root
-SSL.com_TLS_RSA_Root_CA_2022 SSL.com_TLS_ECC_Root_CA_2022 Amazon_Root_CA_1""".split()
+want = sorted(f[:-4] for f in os.listdir(src) if f.endswith(".crt"))  # Debian lists only those trusted for servers
 ders = []
 for w in want:
     f = os.path.join(src, w + ".crt")

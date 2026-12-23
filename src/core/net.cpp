@@ -17,6 +17,7 @@
 #include <openssl/rand.h>
 #include <openssl/sha.h>
 #include <openssl/ssl.h>
+#include <algorithm>
 #include <openssl/x509.h>
 
 namespace dnx {
@@ -47,6 +48,37 @@ static int bio_read(BIO* b, char* p, int n)
 }
 static long bio_ctrl(BIO*, int cmd, long, void*) { return cmd == BIO_CTRL_FLUSH ? 1 : 0; }
 
+// The full root list is large, so a root is only unpacked when a server's certificate names it.
+// The normal check then runs on the whole chain, dates and host name included.
+static void need_root(X509_STORE* store, X509* cert)
+{
+    const u8* want;
+    size_t want_len;
+    if (!cert || !X509_NAME_get0_der(X509_get_issuer_name(cert), &want, &want_len) || !want_len) return;
+    const u8* p = kRootsDer;
+    for (size_t i = 0; i < kRootCount; p += kRootSizes[i++]) {
+        // Quick look first: the name has to be somewhere inside.
+        if (std::search(p, p + kRootSizes[i], want, want + want_len) == p + kRootSizes[i]) continue;
+        const u8* q = p;
+        X509* x = d2i_X509(nullptr, &q, long(kRootSizes[i]));
+        const u8* have;
+        size_t have_len;
+        if (x && X509_NAME_get0_der(X509_get_subject_name(x), &have, &have_len) && have_len == want_len && memcmp(have, want, want_len) == 0)
+            X509_STORE_add_cert(store, x); // adding one twice does nothing
+        X509_free(x);
+    }
+}
+
+static int verify_chain(X509_STORE_CTX* c, void*)
+{
+    X509_STORE* store = X509_STORE_CTX_get0_store(c);
+    need_root(store, X509_STORE_CTX_get0_cert(c));
+    STACK_OF(X509)* more = X509_STORE_CTX_get0_untrusted(c);
+    for (size_t i = 0; more && i < sk_X509_num(more) && i < 10; ++i) need_root(store, sk_X509_value(more, i));
+    ERR_clear_error();
+    return X509_verify_cert(c);
+}
+
 bool tls_global_init(const char* extra)
 {
     if (g_ctx) return true;
@@ -62,16 +94,7 @@ bool tls_global_init(const char* extra)
     SSL_CTX_set_mode(g_ctx, SSL_MODE_RELEASE_BUFFERS | SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
     SSL_CTX_set_session_cache_mode(g_ctx, SSL_SESS_CACHE_OFF);
     X509_STORE* store = SSL_CTX_get_cert_store(g_ctx);
-    int added = 0;
-    const u8* p = kRootsDer;
-    for (size_t i = 0; i < kRootCount; ++i) {
-        const u8* q = p;
-        if (X509* x = d2i_X509(nullptr, &q, long(kRootSizes[i]))) {
-            added += X509_STORE_add_cert(store, x);
-            X509_free(x);
-        }
-        p += kRootSizes[i];
-    }
+    SSL_CTX_set_cert_verify_callback(g_ctx, verify_chain, nullptr);
     if (extra) {
         BIO* b = BIO_new_mem_buf(extra, -1);
         while (X509* x = PEM_read_bio_X509(b, nullptr, nullptr, nullptr)) {
@@ -81,7 +104,7 @@ bool tls_global_init(const char* extra)
         BIO_free(b);
     }
     ERR_clear_error();
-    return added > 0;
+    return true;
 }
 
 void tls_global_exit()
@@ -168,7 +191,7 @@ bool TlsConn::connect(const std::string& host, u16 port, u32 timeout, const std:
     long v = SSL_get_verify_result(ssl_);
     if (v == X509_V_ERR_CERT_NOT_YET_VALID || v == X509_V_ERR_CERT_HAS_EXPIRED)
         err_ = "Security check failed: set the date and time in System Settings";
-    else if (v != X509_V_OK)
+    else if (v != X509_V_OK && v != X509_V_ERR_INVALID_CALL) // that one means: cut off before there was a certificate
         err_ = "Security check failed: the server's certificate isn't trusted";
     else
         err_ = "Secure connection failed";

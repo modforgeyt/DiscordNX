@@ -24,7 +24,7 @@ struct VoiceControls {
 
 class Voice {
 public:
-    enum class Status { Connecting, Connected, Reconnecting, Rejoin, Ended };
+    enum class Status { Connecting, Connected, Reconnecting, Rejoin, Lost, Ended }; // Lost: wait whether Discord names a new server
 
     Voice(VoiceParams p, VoiceControls& ctl, AudioOut* out, AudioIn* in);
     ~Voice(); // stops every thread
@@ -37,6 +37,7 @@ public:
     int mic_level() const { return mic_level_; }
     int mic_state() const { return mic_state_; } // 0 unknown, 1 working, 2 none
     bool user_speaking(u64 user);
+    int sound_state() const { return sound_state_; } // same for the speaker
     u64 packets_in() const { return pkts_in_; }
 
 private:
@@ -72,6 +73,7 @@ private:
     bool pull(Speaker& s, s16* out);
     void send_opus(const u8* opus, size_t n, u32 ts);
     void fail(Status st, const std::string& why);
+    void report(const char* when);
     void queue_json(const std::string& s);
     void queue_bin(const std::vector<u8>& b);
 
@@ -106,7 +108,12 @@ private:
     std::map<u32, std::unique_ptr<Speaker>> speakers_; // by ssrc
     std::map<u32, u64> ssrc_user_;
     std::atomic<bool> sending_{false};
-    std::atomic<int> mic_level_{0}, mic_state_{0};
+    std::atomic<int> mic_level_{0}, mic_state_{0}, sound_state_{0};
+    std::atomic<bool> announced_{false}; // Discord was told that we speak; no voice may go out before
+    std::atomic<bool> heal_{false};
+    std::atomic<u32> n_rx_{0}, n_foreign_{0}, n_locked_{0}, n_tx_{0}, n_send_fail_{0};
+    u32 locked_run_ = 0;
+    u64 locked_since_ = 0, next_guess_ = 0;
     std::atomic<u64> pkts_in_{0};
     u16 rtp_seq_ = 0;
     u32 nonce_ = 0;

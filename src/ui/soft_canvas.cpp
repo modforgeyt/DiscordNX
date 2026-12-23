@@ -42,11 +42,18 @@ void SoftCanvas::clip(int x, int y, int w, int h)
 }
 void SoftCanvas::unclip() { cx0_ = cy0_ = 0; cx1_ = w_; cy1_ = h_; }
 
-static inline uint32_t blend(uint32_t dst, uint32_t color, uint32_t a)
+static inline uint32_t mix(uint32_t dst, uint32_t color, uint32_t a)
 {
     const uint32_t r = color >> 24, g = color >> 16 & 255, b = color >> 8 & 255, i = 255 - a;
     const uint32_t dr = dst & 255, dg = dst >> 8 & 255, db = dst >> 16 & 255;
     return (r * a + dr * i) / 255 | (g * a + dg * i) / 255 << 8 | (b * a + db * i) / 255 << 16 | 0xFF000000u;
+}
+
+void SoftCanvas::blend(int x, int y, uint32_t color, int a)
+{
+    if (x < cx0_ || x >= cx1_ || y < cy0_ || y >= cy1_) return;
+    uint32_t* p = px_ + y * stride_ + x;
+    *p = mix(*p, color, uint32_t(a));
 }
 
 void SoftCanvas::rect(int x, int y, int w, int h, uint32_t color)
@@ -56,10 +63,10 @@ void SoftCanvas::rect(int x, int y, int w, int h, uint32_t color)
     for (int j = y0; j < y1; ++j) {
         uint32_t* p = px_ + j * stride_;
         if (a == 255) {
-            const uint32_t v = blend(0, color, 255);
+            const uint32_t v = mix(0, color, 255);
             for (int i = x0; i < x1; ++i) p[i] = v;
         }
-        else for (int i = x0; i < x1; ++i) p[i] = blend(p[i], color, a);
+        else for (int i = x0; i < x1; ++i) p[i] = mix(p[i], color, a);
     }
 }
 
@@ -111,7 +118,7 @@ void SoftCanvas::text(int x, int base, int size, uint32_t color, const std::stri
                 const int px = gx + k;
                 if (px < cx0_ || px >= cx1_) continue;
                 const uint32_t a = g.bits[size_t(j * g.w + k)] * ca / 255;
-                if (a) p[px] = blend(p[px], color, a);
+                if (a) p[px] = mix(p[px], color, a);
             }
         }
         fx += g.adv;

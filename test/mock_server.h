@@ -31,7 +31,7 @@ struct Ws { // server side of one TLS socket
     ~Ws();
 };
 
-struct Bot { u64 id; std::string token, name; };
+struct Bot { u64 id; std::string token, name, avatar = ""; };
 
 class Server {
 public:
@@ -40,6 +40,7 @@ public:
     u16 port = 0;
     std::string ca_pem;
     std::vector<Bot> bots;
+    std::string guild_name = "Test \\\"Server\\\""; // as JSON
 
     // knobs
     std::atomic<int> rate_limit_next{0};      // answer the next n POSTs with 429
@@ -49,6 +50,10 @@ public:
     std::atomic<bool> reorder{false};
     std::atomic<bool> xchacha_only{false};
     std::atomic<bool> forbid_send{false};
+    std::atomic<bool> quiet_ids{false};       // never say whose sound it is
+    std::atomic<bool> stale_keys{false};      // hand over welcome messages that nobody can use
+    std::atomic<int> outage{0};               // 1: connections cut and refused, 2: nothing gets through in either direction
+    std::atomic<int> early_voice{0};          // packets sent before saying so, for which Discord hangs up
     std::atomic<bool> corrupt{false};         // damage frames as a hostile participant could
 
     // observations
@@ -64,6 +69,8 @@ public:
     void kick_gateway(int code_or_op); // op 7 or op 9, or a close code
     void drop_voice(u64 user, int code); // 0: cut the socket without a close message
     void voice_kick(u64 user);
+    void set_outage(int o);
+    void voice_move(u64 user, int code);  // the call goes on at a new server
     void voice_raw(u64 user, int op, const std::string& data);
 
 private:
@@ -77,7 +84,7 @@ private:
         std::string mode;
         bssl::ScopedEVP_AEAD_CTX aead;
         u32 nonce = 0;
-        bool selected = false;
+        bool selected = false, spoke = false;
         u32 addr = 0; u16 port = 0;
         std::vector<u8> key_package;
         bool in_group = false;

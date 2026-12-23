@@ -1,6 +1,7 @@
 #include "api_nx.h"
 #include "swap.h"
 #include <cstring>
+#include <memory>
 
 namespace dnx {
 
@@ -58,6 +59,63 @@ bool NxApi::call(Cmd c, const void* in, size_t n, std::string& out, uint32_t& rc
     rc = ans.rc;
     out.resize(ans.len <= kListBuf ? ans.len : 0);
     return true;
+}
+
+// The overlay has no SD card open by default, the app has.
+struct Card {
+    const bool was = fsdevGetDeviceFileSystem("sdmc") != nullptr;
+    const bool ok = was || R_SUCCEEDED(fsdevMountSdmc());
+    ~Card() { if (!was && ok) fsdevUnmountDevice("sdmc"); }
+};
+
+// Wi-Fi address and a small set of network buffers, only while the page is open.
+static uint32_t network(bool on)
+{
+    static std::unique_ptr<Card> card;
+    static bool sockets;
+    if (!on) {
+        if (sockets) socketExit();
+        sockets = false;
+        card.reset();
+        return 0;
+    }
+    if (!card) card = std::make_unique<Card>();
+    if (R_FAILED(smInitialize())) return 0;
+    u32 ip = 0;
+    if (R_SUCCEEDED(nifmInitialize(NifmServiceType_User))) {
+        if (R_FAILED(nifmGetCurrentIpAddress(&ip))) ip = 0;
+        nifmExit();
+    }
+    if (ip && !sockets) {
+        static const SocketInitConfig cfg = {
+            .tcp_tx_buf_size = 0x4000, .tcp_rx_buf_size = 0x2000, .tcp_tx_buf_max_size = 0, .tcp_rx_buf_max_size = 0,
+            .udp_tx_buf_size = 0x2400, .udp_rx_buf_size = 0x2400, .sb_efficiency = 1, .num_bsd_sessions = 1, .bsd_service_type = BsdServiceType_User};
+        sockets = R_SUCCEEDED(socketInitialize(&cfg));
+    }
+    smExit();
+    return ip;
+}
+
+void nx_logs_begin(Ui& ui, LogShare& logs, const char* who)
+{
+    ui.logs = &logs;
+    ui.network = network;
+    ui.random = [](uint8_t* p, size_t n) { randomGet(p, n); };
+    ui.service_crashed = [&logs] {
+        Card c;
+        return logs.new_service_crash();
+    };
+    Card c;
+    const bool a = logs.begin_run(who), b = logs.new_service_crash();
+    if (a || b) ui.it_crashed();
+}
+
+void nx_logs_end(LogShare& logs, const char* who)
+{
+    logs.stop();
+    network(false);
+    Card c;
+    logs.end_run(who);
 }
 
 bool NxApi::start_service()

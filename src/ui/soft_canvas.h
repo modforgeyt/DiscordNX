@@ -24,6 +24,7 @@ public:
     int measure(int size, const std::string& s) override;
     void clip(int x, int y, int w, int h) override;
     void unclip() override;
+    void blend(int x, int y, uint32_t color, int alpha) override;
 
 private:
     struct Glyph { int w = 0, h = 0, ox = 0, oy = 0; float adv = 0; std::vector<uint8_t> bits; };

@@ -24,4 +24,8 @@ uint64_t nx_ms();
 // Local wall clock time of a message.
 bool nx_local_time(uint32_t unix_time, int& hour, int& minute);
 
+// Connects the log files page to the console, and notices when the last run didn't end normally.
+void nx_logs_begin(Ui& ui, LogShare& logs, const char* who);
+void nx_logs_end(LogShare& logs, const char* who);
+
 } // namespace dnx
